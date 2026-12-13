@@ -1,0 +1,444 @@
+// Rexurrect: a menu bar and Dock app around ~/.local/bin/rexurrect.
+// Saves which agent conversation runs in each Rex pane, schedules a save every
+// 15 minutes with a LaunchAgent, and resumes the panes after a reboot.
+// Clicking the Dock icon opens the restore window. Opening this app also opens Rex
+// when it is closed, so a restore never fails because Rex was not running.
+// Build: app/build.sh (icons go in ./icons/)
+
+import AppKit
+import ServiceManagement
+import SwiftUI
+
+private let home = FileManager.default.homeDirectoryForCurrentUser.path
+private let runnerPath = home + "/.local/bin/rexurrect-run"
+private let stateDir = home + "/.local/state/rexurrect"
+private let agentLabel = "io.github.charlesrhoward.rexurrect.autosave"
+private let agentPlistPath = home + "/Library/LaunchAgents/\(agentLabel).plist"
+private let autoSaveSeconds = 900
+private let autoOpenWithinSecondsOfBoot: TimeInterval = 30 * 60
+private let fallbackMenuBarSymbol = "arrow.triangle.2.circlepath"
+private let menuBarIconSize = NSSize(width: 18, height: 18)
+private let openAtLoginKey = "wantsOpenAtLogin"
+private let rexBundleID = "com.superlogical.rex"
+private let rexCLIPath = home + "/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex"
+private let rexServerWaitAttempts = 40
+private let rexServerWaitIntervalNanoseconds: UInt64 = 500_000_000
+
+/// The custom menu bar icon bundled by build.sh (MenuBarIcon.pdf/.svg/.png), drawn as a template image.
+private let customMenuBarIcon: NSImage? = {
+    for fileExtension in ["pdf", "svg", "png"] {
+        guard let url = Bundle.main.url(forResource: "MenuBarIcon", withExtension: fileExtension),
+              let image = NSImage(contentsOf: url) else { continue }
+        image.isTemplate = true
+        image.size = menuBarIconSize
+        return image
+    }
+    return nil
+}()
+
+// MARK: - CLI output
+
+struct CheckpointStatus: Decodable {
+    let latestSavedAt: String?
+    let latestPanes: Int
+    let bootTime: String
+    let restoreFile: String?
+    let restoreSavedAt: String?
+}
+
+struct PlanItem: Decodable, Identifiable {
+    var id: String { sessionLabel + windowLabel + command }
+    let sessionLabel: String
+    let windowLabel: String
+    let program: String
+    let source: String
+    let command: String
+    let action: String
+    let detail: String
+    let note: String?
+}
+
+struct RestoreResult: Decodable {
+    let file: String
+    let savedAt: String
+    let applied: Bool
+    let items: [PlanItem]
+}
+
+private struct CLIError: Decodable { let error: String }
+
+// MARK: - Helpers
+
+/// Runs a command off the main thread and returns its exit code and combined output.
+private func runProcess(_ path: String, _ arguments: [String]) async -> (code: Int32, output: String) {
+    await withCheckedContinuation { continuation in
+        DispatchQueue.global(qos: .userInitiated).async {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: path)
+            process.arguments = arguments
+            let pipe = Pipe()
+            process.standardOutput = pipe
+            process.standardError = pipe
+            do {
+                try process.run()
+            } catch {
+                continuation.resume(returning: (-1, "Could not run \(path): \(error.localizedDescription)"))
+                return
+            }
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            continuation.resume(returning: (process.terminationStatus, String(decoding: data, as: UTF8.self)))
+        }
+    }
+}
+
+/// Runs rexurrect with --json and decodes the result, or returns the CLI's error message.
+private func runCheckpointJSON<T: Decodable>(_ type: T.Type, _ arguments: [String]) async -> Result<T, Error> {
+    let (_, output) = await runProcess(runnerPath, arguments + ["--json"])
+    let data = Data(output.utf8)
+    if let value = try? JSONDecoder().decode(T.self, from: data) { return .success(value) }
+    let message = (try? JSONDecoder().decode(CLIError.self, from: data))?.error ?? output.trimmingCharacters(in: .whitespacesAndNewlines)
+    return .failure(NSError(domain: "Rexurrect", code: 1, userInfo: [NSLocalizedDescriptionKey: message]))
+}
+
+private let isoParser: ISO8601DateFormatter = {
+    let formatter = ISO8601DateFormatter()
+    formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    return formatter
+}()
+
+private func parseDate(_ text: String?) -> Date? { text.flatMap { isoParser.date(from: $0) } }
+
+private func describe(_ date: Date?) -> String {
+    guard let date else { return "never" }
+    let formatter = DateFormatter()
+    formatter.dateFormat = Calendar.current.isDateInToday(date) ? "HH:mm" : "MMM d, HH:mm"
+    return formatter.string(from: date)
+}
+
+// MARK: - Model
+
+@MainActor
+final class CheckpointModel: ObservableObject {
+    static let shared = CheckpointModel()
+
+    @Published var status: CheckpointStatus?
+    @Published var plan: RestoreResult?
+    @Published var planError: String?
+    @Published var lastMessage: String?
+    @Published var isBusy = false
+    @Published var autoSaveEnabled = FileManager.default.fileExists(atPath: agentPlistPath)
+    @Published var openAtLogin = SMAppService.mainApp.status == .enabled
+
+    private var directoryWatcher: DispatchSourceFileSystemObject?
+    private var restoreWindow: NSWindow?
+
+    var pendingCount: Int { plan?.items.filter { $0.action == "run" }.count ?? 0 }
+
+    private init() {
+        Task { await start() }
+    }
+
+    private func start() async {
+        firstLaunchSetup()
+        keepLoginItemRegistered()
+        watchStateDirectory()
+        await openRexIfClosed()
+        await refreshStatus()
+        guard shouldOfferRestoreAtLaunch() else { return }
+        showRestoreWindow()
+    }
+
+    /// Auto-save and Open at Login default to on the first time the app runs.
+    private func firstLaunchSetup() {
+        let key = "didFirstLaunchSetup"
+        guard !UserDefaults.standard.bool(forKey: key) else { return }
+        UserDefaults.standard.set(true, forKey: key)
+        setAutoSave(true)
+        setOpenAtLogin(true)
+    }
+
+    /// A rebuild re-signs the app, which can drop its login item; register it again if wanted.
+    private func keepLoginItemRegistered() {
+        guard UserDefaults.standard.bool(forKey: openAtLoginKey), SMAppService.mainApp.status != .enabled else { return }
+        try? SMAppService.mainApp.register()
+        openAtLogin = SMAppService.mainApp.status == .enabled
+    }
+
+    /// After a reboot, offer the restore when a checkpoint from before the boot exists.
+    private func shouldOfferRestoreAtLaunch() -> Bool {
+        guard let status, let boot = parseDate(status.bootTime), let saved = parseDate(status.restoreSavedAt) else { return false }
+        return saved < boot && Date().timeIntervalSince(boot) < autoOpenWithinSecondsOfBoot
+    }
+
+    /// Refresh the menu whenever a save writes into the checkpoint folder.
+    private func watchStateDirectory() {
+        try? FileManager.default.createDirectory(atPath: stateDir, withIntermediateDirectories: true)
+        let descriptor = open(stateDir, O_EVTONLY)
+        guard descriptor >= 0 else { return }
+        let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: descriptor, eventMask: .write, queue: .main)
+        source.setEventHandler { [weak self] in Task { await self?.refreshStatus() } }
+        source.setCancelHandler { close(descriptor) }
+        source.resume()
+        directoryWatcher = source
+    }
+
+    var isRexRunning: Bool { !NSRunningApplication.runningApplications(withBundleIdentifier: rexBundleID).isEmpty }
+
+    /// Opens Rex.app when it is not running, then waits until its server answers.
+    /// - Parameter bringToFront: true shows Rex; false opens it behind the restore window.
+    func openRexIfClosed(bringToFront: Bool = false) async {
+        if isRexRunning {
+            if bringToFront { NSRunningApplication.runningApplications(withBundleIdentifier: rexBundleID).first?.activate() }
+            return
+        }
+        guard let rexURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: rexBundleID) else {
+            lastMessage = "Rex.app is not installed"
+            return
+        }
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = bringToFront
+        lastMessage = "Opening Rex…"
+        do {
+            _ = try await NSWorkspace.shared.openApplication(at: rexURL, configuration: configuration)
+        } catch {
+            lastMessage = "Could not open Rex: \(error.localizedDescription)"
+            return
+        }
+        lastMessage = await waitForRexServer() ? "Opened Rex" : "Rex is open but its server is not answering yet"
+    }
+
+    /// Rex has no "server ready" event, so try a cheap command a bounded number of times (20 s at most).
+    private func waitForRexServer() async -> Bool {
+        for _ in 0..<rexServerWaitAttempts {
+            if await runProcess(rexCLIPath, ["--autostart=false", "ls", "--json"]).code == 0 { return true }
+            try? await Task.sleep(nanoseconds: rexServerWaitIntervalNanoseconds)
+        }
+        return false
+    }
+
+    func refreshStatus() async {
+        if case .success(let value) = await runCheckpointJSON(CheckpointStatus.self, ["status"]) { status = value }
+    }
+
+    func saveNow() async {
+        isBusy = true
+        defer { isBusy = false }
+        let (code, output) = await runProcess(runnerPath, ["save"])
+        let lastLine = output.split(separator: "\n").last.map(String.init) ?? ""
+        lastMessage = code == 0 ? (lastLine.hasPrefix("Unchanged") ? "No changes since the last save" : "Saved") : lastLine
+        await refreshStatus()
+    }
+
+    func loadPlan() async {
+        isBusy = true
+        defer { isBusy = false }
+        switch await runCheckpointJSON(RestoreResult.self, ["restore"]) {
+        case .success(let value): plan = value; planError = nil
+        case .failure(let error): plan = nil; planError = error.localizedDescription
+        }
+    }
+
+    func applyRestore() async {
+        guard let file = plan?.file else { return }
+        isBusy = true
+        await openRexIfClosed()
+        switch await runCheckpointJSON(RestoreResult.self, ["restore", file, "--apply"]) {
+        case .success(let value):
+            let resumed = value.items.filter { $0.action == "run" }.count
+            lastMessage = "Resumed \(resumed) pane\(resumed == 1 ? "" : "s")"
+            await openRexIfClosed(bringToFront: true)
+        case .failure(let error):
+            planError = error.localizedDescription
+        }
+        isBusy = false
+        await loadPlan()
+    }
+
+    func setAutoSave(_ enabled: Bool) {
+        let domain = "gui/\(getuid())"
+        if enabled {
+            let plist: [String: Any] = [
+                "Label": agentLabel,
+                "ProgramArguments": [runnerPath, "save"],
+                "StartInterval": autoSaveSeconds,
+                "RunAtLoad": false,
+                "ProcessType": "Background",
+                "LowPriorityIO": true,
+                "StandardOutPath": stateDir + "/autosave.log",
+                "StandardErrorPath": stateDir + "/autosave.log",
+            ]
+            try? FileManager.default.createDirectory(atPath: stateDir, withIntermediateDirectories: true)
+            (plist as NSDictionary).write(toFile: agentPlistPath, atomically: true)
+            Task {
+                _ = await runProcess("/bin/launchctl", ["bootout", "\(domain)/\(agentLabel)"])
+                _ = await runProcess("/bin/launchctl", ["bootstrap", domain, agentPlistPath])
+            }
+        } else {
+            Task { _ = await runProcess("/bin/launchctl", ["bootout", "\(domain)/\(agentLabel)"]) }
+            try? FileManager.default.removeItem(atPath: agentPlistPath)
+        }
+        autoSaveEnabled = enabled
+    }
+
+    func setOpenAtLogin(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: openAtLoginKey)
+        do {
+            if enabled { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+        } catch {
+            lastMessage = "Open at Login: \(error.localizedDescription)"
+        }
+        openAtLogin = SMAppService.mainApp.status == .enabled
+    }
+
+    func showRestoreWindow() {
+        if restoreWindow == nil {
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 760, height: 520),
+                styleMask: [.titled, .closable, .resizable, .miniaturizable],
+                backing: .buffered,
+                defer: false
+            )
+            window.title = "Restore Rex Panes"
+            window.isReleasedWhenClosed = false
+            window.contentView = NSHostingView(rootView: RestoreView().environmentObject(self))
+            window.center()
+            restoreWindow = window
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        restoreWindow?.makeKeyAndOrderFront(nil)
+        Task {
+            isBusy = true
+            await openRexIfClosed()
+            await loadPlan()
+        }
+    }
+}
+
+// MARK: - Views
+
+struct RestoreView: View {
+    @EnvironmentObject private var model: CheckpointModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            header
+            if let error = model.planError {
+                Text(error).foregroundStyle(.red).textSelection(.enabled)
+            }
+            if let plan = model.plan {
+                List(plan.items) { item in PlanRow(item: item) }
+                    .listStyle(.inset(alternatesRowBackgrounds: true))
+            } else {
+                Spacer()
+            }
+            footer
+        }
+        .padding(16)
+        .frame(minWidth: 560, minHeight: 360)
+    }
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Checkpoint from \(describe(parseDate(model.plan?.savedAt)))").font(.headline)
+            Text("Panes already running their agent are skipped. Missing tabs are recreated.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var footer: some View {
+        HStack {
+            if let message = model.lastMessage { Text(message).foregroundStyle(.secondary) }
+            Spacer()
+            if model.isBusy { ProgressView().controlSize(.small) }
+            Button("Refresh") { Task { await model.loadPlan() } }
+                .disabled(model.isBusy)
+            Button(model.pendingCount == 0 ? "Nothing to Resume" : "Resume \(model.pendingCount) Pane\(model.pendingCount == 1 ? "" : "s")") {
+                Task { await model.applyRestore() }
+            }
+            .keyboardShortcut(.defaultAction)
+            .disabled(model.isBusy || model.pendingCount == 0)
+        }
+    }
+}
+
+struct PlanRow: View {
+    let item: PlanItem
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack {
+                Image(systemName: item.action == "run" ? "play.circle.fill" : "checkmark.circle")
+                    .foregroundStyle(item.action == "run" ? Color.accentColor : Color.secondary)
+                Text("\(item.sessionLabel) › \(item.windowLabel)").fontWeight(.medium)
+                Spacer()
+                Text(item.action == "run" ? "will resume (\(item.detail))" : item.detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Text(item.command)
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .textSelection(.enabled)
+            if let note = item.note {
+                Text(note).font(.caption).foregroundStyle(.orange)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+}
+
+struct MenuContent: View {
+    @EnvironmentObject private var model: CheckpointModel
+
+    var body: some View {
+        let saved = parseDate(model.status?.latestSavedAt)
+        Text("Last saved \(describe(saved)) · \(model.status?.latestPanes ?? 0) panes")
+        if let message = model.lastMessage { Text(message) }
+        Divider()
+        Button("Save Now") { Task { await model.saveNow() } }
+            .keyboardShortcut("s")
+        Button("Restore Panes…") { model.showRestoreWindow() }
+            .keyboardShortcut("r")
+        Button("Open Rex") { Task { await model.openRexIfClosed(bringToFront: true) } }
+            .keyboardShortcut("o")
+        Divider()
+        Toggle("Auto-save Every 15 Minutes", isOn: Binding(get: { model.autoSaveEnabled }, set: { model.setAutoSave($0) }))
+        Toggle("Open at Login", isOn: Binding(get: { model.openAtLogin }, set: { model.setOpenAtLogin($0) }))
+        Button("Show Checkpoints in Finder") { NSWorkspace.shared.open(URL(fileURLWithPath: stateDir)) }
+        Divider()
+        Button("Quit Rexurrect") { NSApp.terminate(nil) }
+            .keyboardShortcut("q")
+    }
+}
+
+/// Clicking the Dock icon opens the restore window (and Rex, if it is closed).
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        Task { @MainActor in CheckpointModel.shared.showRestoreWindow() }
+        return true
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+}
+
+@main
+struct RexurrectApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @ObservedObject private var model = CheckpointModel.shared
+
+    var body: some Scene {
+        MenuBarExtra {
+            MenuContent().environmentObject(model)
+        } label: {
+            if let icon = customMenuBarIcon {
+                Image(nsImage: icon)
+            } else {
+                Image(systemName: fallbackMenuBarSymbol)
+            }
+        }
+    }
+}

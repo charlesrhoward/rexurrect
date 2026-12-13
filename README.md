@@ -1,0 +1,70 @@
+<p align="center">
+  <img src="icons/AppIcon.png" width="160" alt="Rexurrect icon">
+</p>
+
+<h1 align="center">rexurrect</h1>
+
+<p align="center"><b>Reboot your Mac. Keep your agents.</b></p>
+
+You run twenty coding agents in [Rex](https://rex.superlogical.com) panes. Claude in one, Codex in four more, Antigravity off to the side, each deep in a conversation. Then macOS wants an update, WindowServer has been leaking for 81 days, and a reboot means losing all of them.
+
+Rexurrect records which conversation each pane is running, every 15 minutes. After the reboot, one click types the right `--resume` command back into every pane.
+
+```
+$ rexurrect restore
+Dry run of checkpoint from 2026-12-13T18:42:10.118Z
+
+api            refactor-auth            would run: cd /Users/you/code/api && claude --resume 0193b2… --model opus
+api            flaky-tests              would run: cd /Users/you/code/api && codex resume 019a7c… --yolo
+web            landing-page             would run (new tab): cd /Users/you/code/web && codex resume 019a81…
+infra          terraform-drift          skip: already running claude
+
+Nothing was sent. Add --apply to run these.
+```
+
+## What it does
+
+- **Saves on a schedule.** A LaunchAgent records every pane every 15 minutes. If nothing changed, it writes nothing.
+- **Restores the right checkpoint.** It restores the last checkpoint saved *before* the reboot, so an auto-save of your empty shells after boot can't overwrite it.
+- **Resumes each conversation, not just the program.**
+  - Claude and Kimi: Rex's own resume record, minus the original prompt, so the agent isn't sent it twice.
+  - Codex: matches the pane title to its thread in `~/.codex/state_5.sqlite`.
+  - Antigravity: `--continue`.
+  - Anything else is relaunched with its original command line.
+- **Never interrupts running work.** A pane that is already busy is skipped. Missing tabs and sessions are recreated.
+- **Starts Rex for you.** The menu bar and Dock app opens Rex if it's closed, shows the restore plan, and resumes everything in one click.
+
+## Install
+
+Requires macOS 14+, [Rex](https://rex.superlogical.com), Node 22.18+, and the Xcode Command Line Tools to build the app.
+
+```sh
+git clone https://github.com/charlesrhoward/rexurrect.git
+cd rexurrect
+./install.sh          # CLI + Rexurrect.app (opens it; auto-save and Open at Login turn on)
+./install.sh --cli    # just the CLI
+```
+
+## Use
+
+| | |
+|---|---|
+| `rexurrect save` | Record every pane now |
+| `rexurrect restore` | Dry run of the restore |
+| `rexurrect restore --apply` | Type the resume commands into the panes |
+| `rexurrect show [FILE]` | Print a checkpoint |
+| `rexurrect status` | Last save, boot time, and which checkpoint a restore would use |
+
+After a reboot, click **Rexurrect** in the Dock and press **Resume**.
+
+Checkpoints are kept in `~/.local/state/rexurrect/`. Anything older than 14 days is pruned, but the newest 50 are always kept.
+
+## How it works
+
+`rexurrect` is a single TypeScript file that Node runs directly, with no dependencies and no build step. It asks the Rex CLI about each pane (`block call … process / pwd / title / program_resume_records`) and always passes `--autostart=false`, so a scheduled save can never start a Rex server on its own. Rexurrect.app is one SwiftUI file with a small build script.
+
+Rexurrect is not affiliated with Rex or Superlogical.
+
+## License
+
+MIT

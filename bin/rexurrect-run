@@ -1,0 +1,8 @@
+#!/bin/zsh
+# Runs rexurrect with a PATH that works outside a login shell (the launchd
+# auto-save and Rexurrect.app). Picks the newest nvm Node 22+, which has
+# node:sqlite, else Homebrew's node. The script lives next to this wrapper.
+rex_dir="$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS"
+node_dir=$(ls -d "$HOME"/.nvm/versions/node/v2[2-9].*/bin 2>/dev/null | sort -V | tail -1)
+export PATH="$HOME/.local/bin:$rex_dir:${node_dir:+$node_dir:}/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+exec node --disable-warning=ExperimentalWarning "${0:A:h}/rexurrect.ts" "$@"

@@ -1,0 +1,451 @@
+#!/usr/bin/env -S node --disable-warning=ExperimentalWarning
+/**
+ * rexurrect: record which agent conversation runs in each Rex pane, and
+ * resume them after a reboot.
+ *
+ *   rexurrect save                 record every pane (default command)
+ *   rexurrect show [FILE]          print a saved checkpoint
+ *   rexurrect restore [FILE]       dry run: print what restore would do
+ *   rexurrect restore [FILE] --apply   type the resume commands into the panes
+ *   rexurrect status               last save, boot time, and the checkpoint restore would use
+ *   Add --json to restore or status for machine-readable output (used by Rexurrect.app).
+ *
+ * Checkpoints live in ~/.local/state/rexurrect/ (latest.json is the newest).
+ * A save that matches the newest checkpoint writes nothing. Checkpoints older
+ * than 14 days are pruned, keeping at least the newest 50.
+ *
+ * Restore without FILE uses the newest checkpoint saved before this Mac last
+ * booted, so an auto-save that runs after a reboot (and records empty shells)
+ * can't replace the layout you want back. With no reboot since, it uses latest.
+ *
+ * Where each resume command comes from:
+ *   rex          Rex's own resume record (Claude, Kimi). Rex may relaunch these
+ *                itself after a restart; restore skips a pane already running it.
+ *   codex-title  Codex pane title matched to a thread name in ~/.codex/state_5.sqlite.
+ *   codex-guess  No title match; newest interactive Codex thread in the pane's folder.
+ *   continue     Antigravity: continues its most recent conversation.
+ *   relaunch     Unknown program: runs the same command line again.
+ */
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync, copyFileSync } from "node:fs";
+import { homedir, uptime } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+
+type ResumeSource = "rex" | "codex-title" | "codex-guess" | "continue" | "relaunch" | "shell";
+
+interface PaneRecord {
+  sessionId: string;
+  sessionLabel: string;
+  windowId: string;
+  windowLabel: string;
+  blockId: string;
+  cwd: string;
+  program: string;
+  title: string;
+  resume: string[] | null;
+  source: ResumeSource;
+  note?: string;
+}
+
+interface Checkpoint {
+  savedAt: string;
+  panes: PaneRecord[];
+}
+
+interface RexProcess {
+  foreground?: { pid: number; name: string; cwd?: string };
+}
+
+interface RexResumeRecord {
+  chosen?: boolean;
+  command: string[];
+  cwd?: string;
+}
+
+const STATE_DIR = join(homedir(), ".local/state/rexurrect");
+const LATEST = join(STATE_DIR, "latest.json");
+const CODEX_DB = join(homedir(), ".codex/state_5.sqlite");
+const SHELLS = new Set(["zsh", "bash", "sh", "fish", "login", "-zsh", "-bash"]);
+const SPINNER_PREFIX = /^[^\p{L}\p{N}]+/u;
+
+const CHECKPOINT_FILE = /^checkpoint-.*\.json$/;
+const PRUNE_AFTER_MS = 14 * 24 * 60 * 60 * 1000;
+const KEEP_AT_LEAST = 50;
+
+/**
+ * Run a rex subcommand and return stdout ("" on failure). Never starts a Rex
+ * server: a scheduled save must not launch one when Rex isn't running.
+ */
+const rex = (...args: string[]): string => {
+  try {
+    return execFileSync("rex", ["--autostart=false", ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+  } catch {
+    return "";
+  }
+};
+
+/** Run a rex subcommand that prints JSON; returns undefined when it fails. */
+const rexJson = <T>(...args: string[]): T | undefined => {
+  const output = rex(...args);
+  if (!output) return undefined;
+  try {
+    return JSON.parse(output) as T;
+  } catch {
+    return undefined;
+  }
+};
+
+const callBlock = <T>(sessionId: string, blockId: string, method: string): T | undefined =>
+  rexJson<T>("block", "call", "-s", sessionId, "-b", blockId, method, "{}");
+
+/** Full argv of a process, split on whitespace (good enough for agent flags). */
+const processArgv = (pid: number): string[] => {
+  try {
+    return execFileSync("ps", ["-o", "args=", "-p", String(pid)], { encoding: "utf8" }).trim().split(/\s+/);
+  } catch {
+    return [];
+  }
+};
+
+const flagsOf = (argv: string[]): string[] => argv.slice(1).filter((arg) => arg.startsWith("-"));
+
+const CLAUDE_VALUE_FLAGS = new Set([
+  "--resume", "-r", "--add-dir", "--model", "--permission-mode", "--settings", "--mcp-config", "--agent",
+  "--fallback-model", "--session-id", "--append-system-prompt", "--system-prompt", "--allowedTools",
+  "--disallowedTools", "--name", "-n",
+]);
+
+/**
+ * Drop the initial prompt from a Claude command line, so resuming doesn't send
+ * it to the agent a second time. Flags and their values are kept.
+ */
+const withoutClaudePrompt = (command: string[]): { command: string[]; dropped: boolean } => {
+  const [program, ...args] = command;
+  const kept = [program];
+  let dropped = false;
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index];
+    if (arg.startsWith("-")) {
+      kept.push(arg);
+      if (CLAUDE_VALUE_FLAGS.has(arg) && index + 1 < args.length) kept.push(args[++index]);
+      continue;
+    }
+    dropped = true;
+  }
+  return { command: kept, dropped };
+};
+
+/** "⠦ Fix the flaky login test | my-app" -> "Fix the flaky login test" */
+const codexThreadName = (title: string): string =>
+  title.replace(SPINNER_PREFIX, "").replace(/\s+\|\s+[^|]*$/, "").trim();
+
+const openCodexDb = (): DatabaseSync | undefined => {
+  if (!existsSync(CODEX_DB)) return undefined;
+  try {
+    return new DatabaseSync(CODEX_DB, { readOnly: true });
+  } catch {
+    return undefined;
+  }
+};
+
+/** Find the Codex thread a pane is showing: by name first, then newest in its folder. */
+const findCodexThread = (
+  db: DatabaseSync | undefined,
+  title: string,
+  cwd: string,
+): { id: string; source: "codex-title" | "codex-guess"; note?: string } | undefined => {
+  if (!db) return undefined;
+  const name = codexThreadName(title);
+  if (name) {
+    const byName = db
+      .prepare("select id from threads where name = ? and cwd = ? and archived = 0 order by updated_at_ms desc")
+      .all(name, cwd) as { id: string }[];
+    if (byName.length === 1) return { id: byName[0].id, source: "codex-title" };
+    if (byName.length > 1) {
+      return { id: byName[0].id, source: "codex-guess", note: `${byName.length} threads named "${name}"; took newest` };
+    }
+  }
+  const newest = db
+    .prepare(
+      "select id from threads where cwd = ? and archived = 0 and thread_source = 'user' order by updated_at_ms desc limit 1",
+    )
+    .get(cwd) as { id: string } | undefined;
+  if (!newest) return undefined;
+  return { id: newest.id, source: "codex-guess", note: "no title match; newest thread in this folder" };
+};
+
+/** Work out the resume command for one pane. */
+const describePane = (
+  base: Omit<PaneRecord, "cwd" | "program" | "title" | "resume" | "source">,
+  codexDb: DatabaseSync | undefined,
+): PaneRecord => {
+  const { sessionId, blockId } = base;
+  const foreground = callBlock<RexProcess>(sessionId, blockId, "process")?.foreground;
+  const pwd = callBlock<{ pwd?: string }>(sessionId, blockId, "pwd")?.pwd ?? homedir();
+  const title = callBlock<{ title?: string }>(sessionId, blockId, "title")?.title ?? "";
+  const program = foreground?.name ?? "shell";
+  const cwd = foreground?.cwd ?? pwd;
+  const pane = { ...base, cwd, program, title };
+
+  if (!foreground || SHELLS.has(program)) return { ...pane, program: "shell", resume: null, source: "shell" };
+
+  const records = callBlock<{ records?: RexResumeRecord[] }>(sessionId, blockId, "program_resume_records")?.records ?? [];
+  const chosen = records.find((record) => record.chosen);
+  if (chosen) {
+    const resumeCwd = chosen.cwd ?? cwd;
+    if (chosen.command[0] !== "claude") return { ...pane, cwd: resumeCwd, resume: chosen.command, source: "rex" };
+    const { command, dropped } = withoutClaudePrompt(chosen.command);
+    return { ...pane, cwd: resumeCwd, resume: command, source: "rex", note: dropped ? "initial prompt dropped" : undefined };
+  }
+
+  const argv = processArgv(foreground.pid);
+  if (program === "codex") {
+    const thread = findCodexThread(codexDb, title, cwd);
+    if (thread) {
+      return { ...pane, resume: ["codex", "resume", thread.id, ...flagsOf(argv)], source: thread.source, note: thread.note };
+    }
+    return { ...pane, resume: ["codex", "resume", ...flagsOf(argv)], source: "codex-guess", note: "no thread found; opens the picker" };
+  }
+  if (program === "agy") {
+    return { ...pane, resume: ["agy", ...flagsOf(argv), "--continue"], source: "continue", note: "most recent Antigravity conversation" };
+  }
+  return { ...pane, resume: argv.length > 0 ? argv : [program], source: "relaunch", note: "relaunches the program; no conversation resume known" };
+};
+
+/** Record every pane in every Rex session. */
+const save = (): void => {
+  const sessions = rexJson<{ sessions: { session_id: string; label: string }[] }>("ls", "--json")?.sessions;
+  if (!sessions) throw new Error("Could not list Rex sessions. Is the Rex server running?");
+
+  const codexDb = openCodexDb();
+  const panes: PaneRecord[] = [];
+  for (const session of sessions) {
+    const windows = rexJson<{ windows: { window_id: string; label?: string }[] }>("window", "ls", "-s", session.session_id, "--json")?.windows ?? [];
+    const windowLabels = new Map(windows.map((window) => [window.window_id, window.label ?? ""]));
+    const blocks = rexJson<{ blocks: { block_id: string; flavor: string; window_id: string }[] }>("block", "ls", "-s", session.session_id, "--json")?.blocks ?? [];
+    for (const block of blocks) {
+      if (!block.flavor.endsWith("terminal.shell")) continue;
+      panes.push(
+        describePane(
+          {
+            sessionId: session.session_id,
+            sessionLabel: session.label,
+            windowId: block.window_id,
+            windowLabel: windowLabels.get(block.window_id) ?? "",
+            blockId: block.block_id,
+          },
+          codexDb,
+        ),
+      );
+    }
+  }
+  codexDb?.close();
+  if (panes.length === 0) throw new Error("Rex has no panes open; nothing saved.");
+
+  mkdirSync(STATE_DIR, { recursive: true });
+  if (existsSync(LATEST) && sameLayout(loadCheckpoint(LATEST).panes, panes)) {
+    console.log(`Unchanged since ${loadCheckpoint(LATEST).savedAt}; nothing saved.`);
+    return;
+  }
+  const checkpoint: Checkpoint = { savedAt: new Date().toISOString(), panes };
+  const file = join(STATE_DIR, `checkpoint-${checkpoint.savedAt.replace(/[:.]/g, "-")}.json`);
+  writeFileSync(file, JSON.stringify(checkpoint, null, 2));
+  copyFileSync(file, LATEST);
+  pruneCheckpoints();
+  show(file);
+  console.log(`\nSaved ${file}\n(also ${LATEST})`);
+};
+
+/** Compare what restore would do, ignoring pane titles (Codex animates its spinner in them). */
+const sameLayout = (before: PaneRecord[], after: PaneRecord[]): boolean => {
+  const key = (panes: PaneRecord[]): string =>
+    JSON.stringify(panes.map(({ blockId, sessionLabel, windowLabel, cwd, program, resume }) => [blockId, sessionLabel, windowLabel, cwd, program, resume]));
+  return key(before) === key(after);
+};
+
+/** Checkpoint files, newest first. */
+const listCheckpoints = (): string[] =>
+  existsSync(STATE_DIR)
+    ? readdirSync(STATE_DIR).filter((name) => CHECKPOINT_FILE.test(name)).sort().reverse().map((name) => join(STATE_DIR, name))
+    : [];
+
+const pruneCheckpoints = (): void => {
+  const cutoff = Date.now() - PRUNE_AFTER_MS;
+  for (const file of listCheckpoints().slice(KEEP_AT_LEAST)) {
+    if (statSync(file).mtimeMs < cutoff) unlinkSync(file);
+  }
+};
+
+const bootTime = (): Date => new Date(Date.now() - uptime() * 1000);
+
+/** The checkpoint restore uses by default: newest saved before the last boot, else latest. */
+const defaultRestoreFile = (): string => {
+  const boot = bootTime().getTime();
+  const beforeBoot = listCheckpoints().find((file) => Date.parse(loadCheckpoint(file).savedAt) < boot);
+  return beforeBoot ?? LATEST;
+};
+
+const loadCheckpoint = (file = LATEST): Checkpoint => {
+  if (!existsSync(file)) throw new Error(`No checkpoint at ${file}. Run "rexurrect save" first.`);
+  return JSON.parse(readFileSync(file, "utf8")) as Checkpoint;
+};
+
+const truncate = (text: string, width: number): string => (text.length > width ? `${text.slice(0, width - 1)}…` : text.padEnd(width));
+
+const show = (file?: string): void => {
+  const checkpoint = loadCheckpoint(file);
+  console.log(`Checkpoint from ${checkpoint.savedAt}: ${checkpoint.panes.length} panes\n`);
+  for (const pane of checkpoint.panes) {
+    const command = pane.resume ? pane.resume.join(" ") : "(shell only)";
+    console.log(
+      `${truncate(pane.sessionLabel, 16)} ${truncate(pane.windowLabel, 24)} ${truncate(pane.source, 11)} ${command}${pane.note ? `   [${pane.note}]` : ""}`,
+    );
+  }
+};
+
+const shellQuote = (arg: string): string => (/^[\w@%+=:,./-]+$/.test(arg) ? arg : `'${arg.replaceAll("'", "'\\''")}'`);
+
+const BLOCK_ID = /block:[0-9a-f-]{36}/;
+const SESSION_ID = /session:[0-9a-f-]{36}/;
+
+/** Where a pane's resume command should go now: its old block, or a new one. */
+const resolveTarget = (
+  pane: PaneRecord,
+  liveSessions: Map<string, string>,
+  apply: boolean,
+): { sessionId: string; blockId: string; created: string } | { skip: string } => {
+  const sessionId = liveSessions.has(pane.sessionId)
+    ? pane.sessionId
+    : [...liveSessions].find(([, label]) => label === pane.sessionLabel)?.[0];
+
+  if (sessionId) {
+    const blocks = rexJson<{ blocks: { block_id: string }[] }>("block", "ls", "-s", sessionId, "--json")?.blocks ?? [];
+    if (blocks.some((block) => block.block_id === pane.blockId)) {
+      const foreground = callBlock<RexProcess>(sessionId, pane.blockId, "process")?.foreground;
+      if (foreground && !SHELLS.has(foreground.name)) {
+        return { skip: foreground.name === pane.program ? `already running ${pane.program}` : `busy running ${foreground.name}` };
+      }
+      return { sessionId, blockId: pane.blockId, created: "" };
+    }
+    if (!apply) return { sessionId, blockId: "(new tab)", created: "new tab" };
+    const output = rex("window", "new", "-s", sessionId, pane.windowLabel, "-c", pane.cwd, "--focus=false", "--json");
+    const blockId = output.match(BLOCK_ID)?.[0];
+    return blockId ? { sessionId, blockId, created: "new tab" } : { skip: "could not create a tab" };
+  }
+
+  if (!apply) return { sessionId: "(new session)", blockId: "(new tab)", created: "new session" };
+  const output = rex("new", pane.sessionLabel, "-c", pane.cwd, "--window", pane.windowLabel, "--json");
+  const newSessionId = output.match(SESSION_ID)?.[0];
+  const blockId = output.match(BLOCK_ID)?.[0];
+  if (!newSessionId || !blockId) return { skip: "could not create a session" };
+  liveSessions.set(newSessionId, pane.sessionLabel);
+  return { sessionId: newSessionId, blockId, created: "new session" };
+};
+
+interface PlanItem {
+  sessionLabel: string;
+  windowLabel: string;
+  program: string;
+  source: ResumeSource;
+  command: string;
+  action: "run" | "skip";
+  detail: string;
+  note?: string;
+}
+
+interface RestoreResult {
+  file: string;
+  savedAt: string;
+  applied: boolean;
+  items: PlanItem[];
+}
+
+/** Work out, and with apply carry out, the resume command for every saved pane. */
+const restore = (file: string, apply: boolean): RestoreResult => {
+  const checkpoint = loadCheckpoint(file);
+  const sessions = rexJson<{ sessions: { session_id: string; label: string }[] }>("ls", "--json")?.sessions;
+  if (!sessions) throw new Error("Could not reach Rex. Open the Rex app, then try again.");
+  const liveSessions = new Map(sessions.map((session) => [session.session_id, session.label]));
+  const ownBlock = process.env.REX_BLOCK;
+  const items: PlanItem[] = [];
+
+  for (const pane of checkpoint.panes) {
+    if (!pane.resume) continue;
+    const command = `cd ${shellQuote(pane.cwd)} && ${pane.resume.map(shellQuote).join(" ")}`;
+    const base = { sessionLabel: pane.sessionLabel, windowLabel: pane.windowLabel, program: pane.program, source: pane.source, command, note: pane.note };
+    if (pane.blockId === ownBlock) {
+      items.push({ ...base, action: "skip", detail: "this pane is running rexurrect; run the command yourself" });
+      continue;
+    }
+    const target = resolveTarget(pane, liveSessions, apply);
+    if ("skip" in target) {
+      items.push({ ...base, action: "skip", detail: target.skip });
+      continue;
+    }
+    if (apply) {
+      rex("send", "-s", target.sessionId, "-b", target.blockId, command);
+      rex("send-key", "-s", target.sessionId, "-b", target.blockId, "enter");
+    }
+    items.push({ ...base, action: "run", detail: target.created || "same pane" });
+  }
+  return { file, savedAt: checkpoint.savedAt, applied: apply, items };
+};
+
+const printRestore = (result: RestoreResult): void => {
+  console.log(`${result.applied ? "Restored" : "Dry run of"} checkpoint from ${result.savedAt}\n(${result.file})\n`);
+  for (const item of result.items) {
+    const label = `${truncate(item.sessionLabel, 16)} ${truncate(item.windowLabel, 24)}`;
+    if (item.action === "skip") {
+      console.log(`${label} skip: ${item.detail}${item.detail.startsWith("this pane") ? `: ${item.command}` : ""}`);
+      continue;
+    }
+    const where = item.detail === "same pane" ? "" : ` (${item.detail})`;
+    console.log(`${label} ${result.applied ? "ran" : "would run"}${where}: ${item.command}`);
+  }
+  if (!result.applied) console.log("\nNothing was sent. Add --apply to run these.");
+};
+
+/** Last save, boot time, and which checkpoint restore would use. */
+const status = () => {
+  const latest = existsSync(LATEST) ? loadCheckpoint(LATEST) : undefined;
+  const restoreFile = defaultRestoreFile();
+  const restoreFrom = existsSync(restoreFile) ? loadCheckpoint(restoreFile) : undefined;
+  return {
+    latestSavedAt: latest?.savedAt ?? null,
+    latestPanes: latest?.panes.length ?? 0,
+    bootTime: bootTime().toISOString(),
+    restoreFile: restoreFrom ? restoreFile : null,
+    restoreSavedAt: restoreFrom?.savedAt ?? null,
+    checkpoints: listCheckpoints().length,
+    stateDir: STATE_DIR,
+  };
+};
+
+const main = (): void => {
+  const [command = "save", ...rest] = process.argv.slice(2);
+  const apply = rest.includes("--apply");
+  const json = rest.includes("--json");
+  const file = rest.find((arg) => !arg.startsWith("--"));
+  if (command === "save") return save();
+  if (command === "show") return show(file);
+  if (command === "restore") {
+    const result = restore(file ?? defaultRestoreFile(), apply);
+    return json ? console.log(JSON.stringify(result)) : printRestore(result);
+  }
+  if (command === "status") {
+    const result = status();
+    return console.log(json ? JSON.stringify(result) : JSON.stringify(result, null, 2));
+  }
+  console.log("Usage: rexurrect save | show [FILE] | restore [FILE] [--apply] [--json] | status [--json]");
+  process.exitCode = 1;
+};
+
+try {
+  main();
+} catch (error) {
+  const message = error instanceof Error ? error.message : String(error);
+  if (process.argv.includes("--json")) console.log(JSON.stringify({ error: message }));
+  else console.error(message);
+  process.exitCode = 1;
+}
