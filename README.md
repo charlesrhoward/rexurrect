@@ -42,8 +42,25 @@ Requires macOS 14+, [Rex](https://rex.superlogical.com), Node 22.18+, and the Xc
 git clone https://github.com/charlesrhoward/rexurrect.git
 cd rexurrect
 ./install.sh          # CLI + Rexurrect.app (opens it; auto-save and Open at Login turn on)
-./install.sh --cli    # just the CLI
+./install.sh --cli    # CLI + auto-save, no app
+./install.sh --cli --auto-restore   # unattended Mac: resume the panes by itself at login after a power cut
 ```
+
+### A Mac nobody sits at
+
+With `--auto-restore`, a LaunchAgent runs `rexurrect autorestore` at login. If the Mac booted within the last 30 minutes and there's a checkpoint from before the boot, it opens Rex, waits for its server, and resumes the panes once. Pair it with `sudo pmset -a autorestart 1` so the Mac powers on when the power comes back, and automatic login.
+
+### Leaving panes alone
+
+Agents that something else restarts (a supervisor, a respawn script) should not be resumed twice. List them in `~/.config/rexurrect/exclude`, one per line: a session label glob or the end of a block id.
+
+```
+# restarted fresh by our respawn script
+rs-*
+309977d5f370
+```
+
+Excluded panes are never saved and never typed into.
 
 ## Use
 
@@ -54,6 +71,7 @@ cd rexurrect
 | `rexurrect restore --apply` | Type the resume commands into the panes |
 | `rexurrect show [FILE]` | Print a checkpoint |
 | `rexurrect status` | Last save, boot time, and which checkpoint a restore would use |
+| `rexurrect autorestore` | Right after a boot: open Rex, wait, restore once (used by `--auto-restore`) |
 
 After a reboot, click **Rexurrect** in the Dock and press **Resume**.
 

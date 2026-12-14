@@ -1,21 +1,66 @@
 #!/bin/zsh
-# Installs the rexurrect CLI into ~/.local/bin and builds Rexurrect.app into ~/Applications.
-#   ./install.sh          CLI + app
-#   ./install.sh --cli    CLI only (no Swift toolchain needed)
+# Installs rexurrect.
+#   ./install.sh                  CLI + Rexurrect.app (the app turns on auto-save and Open at Login)
+#   ./install.sh --cli            CLI + auto-save every 15 minutes, no app (no Swift toolchain needed)
+#   ./install.sh --auto-restore   also resume the panes by itself at login after a reboot,
+#                                 for a Mac nobody sits at (a Mac mini that loses power)
+# Flags combine: ./install.sh --cli --auto-restore
 set -euo pipefail
 repo=${0:A:h}
 bin_dir="$HOME/.local/bin"
+state_dir="$HOME/.local/state/rexurrect"
+agents_dir="$HOME/Library/LaunchAgents"
+label_prefix=io.github.charlesrhoward.rexurrect
+want_app=1
+want_auto_restore=0
+for arg in "$@"; do
+  case $arg in
+    --cli) want_app=0 ;;
+    --auto-restore) want_auto_restore=1 ;;
+    *) echo "Unknown option: $arg" >&2; exit 1 ;;
+  esac
+done
 
-node_major=$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)
-if (( node_major < 22 )); then
-  echo "rexurrect needs Node 22.18+ (type stripping and node:sqlite). Found: $(node -v 2>/dev/null || echo none)" >&2
+node_version=$(PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" node -v 2>/dev/null || echo none)
+if [[ $node_version != v2[2-9].* && $node_version != v[3-9][0-9].* ]]; then
+  echo "rexurrect needs Node 22.18+ (type stripping and node:sqlite). Found: $node_version" >&2
   exit 1
 fi
 
-mkdir -p "$bin_dir"
+mkdir -p "$bin_dir" "$state_dir" "$agents_dir"
 cp "$repo/bin/rexurrect.ts" "$repo/bin/rexurrect-run" "$bin_dir/"
 ln -sf "$bin_dir/rexurrect-run" "$bin_dir/rexurrect"
 echo "Installed $bin_dir/rexurrect"
 
-[[ ${1:-} == --cli ]] && exit 0
-"$repo/app/build.sh"
+# Writes a LaunchAgent that runs `rexurrect <command>` and (re)loads it.
+install_agent() {
+  local name=$1 command=$2 schedule=$3
+  local label="$label_prefix.$name" plist="$agents_dir/$label_prefix.$name.plist"
+  cat > "$plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$label</string>
+  <key>ProgramArguments</key><array><string>$bin_dir/rexurrect-run</string><string>$command</string></array>
+  $schedule
+  <key>ProcessType</key><string>Background</string>
+  <key>StandardOutPath</key><string>$state_dir/$name.log</string>
+  <key>StandardErrorPath</key><string>$state_dir/$name.log</string>
+</dict>
+</plist>
+PLIST
+  launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
+  launchctl bootstrap "gui/$(id -u)" "$plist"
+  echo "Loaded LaunchAgent $label"
+}
+
+if (( ! want_app )); then
+  install_agent autosave save "<key>StartInterval</key><integer>900</integer><key>RunAtLoad</key><false/><key>LowPriorityIO</key><true/>"
+fi
+if (( want_auto_restore )); then
+  install_agent autorestore autorestore "<key>RunAtLoad</key><true/>"
+fi
+if (( want_app )); then
+  "$repo/app/build.sh"
+fi

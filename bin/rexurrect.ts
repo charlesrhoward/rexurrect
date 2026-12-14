@@ -8,7 +8,13 @@
  *   rexurrect restore [FILE]       dry run: print what restore would do
  *   rexurrect restore [FILE] --apply   type the resume commands into the panes
  *   rexurrect status               last save, boot time, and the checkpoint restore would use
+ *   rexurrect autorestore          at login after a reboot: wait for Rex, then restore --apply once
  *   Add --json to restore or status for machine-readable output (used by Rexurrect.app).
+ *
+ * Panes to leave alone (for example agents another tool restarts) go in
+ * ~/.config/rexurrect/exclude, one per line: a session label glob such as
+ * "rs-*", or the last 8+ hex characters of a block id. "#" starts a comment.
+ * Excluded panes are never saved and never typed into.
  *
  * Checkpoints live in ~/.local/state/rexurrect/ (latest.json is the newest).
  * A save that matches the newest checkpoint writes nothing. Checkpoints older
@@ -64,6 +70,12 @@ interface RexResumeRecord {
 }
 
 const STATE_DIR = join(homedir(), ".local/state/rexurrect");
+const EXCLUDE_FILE = join(homedir(), ".config/rexurrect/exclude");
+const AUTORESTORE_MARKER = join(STATE_DIR, "autorestored-boot.txt");
+const AUTORESTORE_WITHIN_MS = 30 * 60 * 1000;
+const REX_WAIT_ATTEMPTS = 120;
+const REX_WAIT_INTERVAL_MS = 5000;
+const REX_BUNDLE_ID = "com.superlogical.rex";
 const LATEST = join(STATE_DIR, "latest.json");
 const CODEX_DB = join(homedir(), ".codex/state_5.sqlite");
 const SHELLS = new Set(["zsh", "bash", "sh", "fish", "login", "-zsh", "-bash"]);
@@ -214,11 +226,40 @@ const describePane = (
 };
 
 /** Record every pane in every Rex session. */
+interface ExcludeRules {
+  sessionPatterns: RegExp[];
+  blockSuffixes: string[];
+}
+
+const BLOCK_SUFFIX = /^[0-9a-f-]{8,}$/;
+
+/** Turn a glob ("rs-*", "build?") into an anchored regular expression. */
+const globToRegExp = (glob: string): RegExp =>
+  new RegExp(`^${glob.replace(/[.+^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*").replaceAll("?", ".")}$`);
+
+/** Read ~/.config/rexurrect/exclude. Missing file means nothing is excluded. */
+const loadExcludeRules = (): ExcludeRules => {
+  const rules: ExcludeRules = { sessionPatterns: [], blockSuffixes: [] };
+  if (!existsSync(EXCLUDE_FILE)) return rules;
+  for (const raw of readFileSync(EXCLUDE_FILE, "utf8").split("\n")) {
+    const line = raw.replace(/#.*/, "").trim();
+    if (!line) continue;
+    if (BLOCK_SUFFIX.test(line)) rules.blockSuffixes.push(line);
+    else rules.sessionPatterns.push(globToRegExp(line));
+  }
+  return rules;
+};
+
+const isExcluded = (rules: ExcludeRules, sessionLabel: string, blockId: string): boolean =>
+  rules.sessionPatterns.some((pattern) => pattern.test(sessionLabel)) ||
+  rules.blockSuffixes.some((suffix) => blockId.endsWith(suffix));
+
 const save = (): void => {
   const sessions = rexJson<{ sessions: { session_id: string; label: string }[] }>("ls", "--json")?.sessions;
   if (!sessions) throw new Error("Could not list Rex sessions. Is the Rex server running?");
 
   const codexDb = openCodexDb();
+  const excludeRules = loadExcludeRules();
   const panes: PaneRecord[] = [];
   for (const session of sessions) {
     const windows = rexJson<{ windows: { window_id: string; label?: string }[] }>("window", "ls", "-s", session.session_id, "--json")?.windows ?? [];
@@ -226,6 +267,7 @@ const save = (): void => {
     const blocks = rexJson<{ blocks: { block_id: string; flavor: string; window_id: string }[] }>("block", "ls", "-s", session.session_id, "--json")?.blocks ?? [];
     for (const block of blocks) {
       if (!block.flavor.endsWith("terminal.shell")) continue;
+      if (isExcluded(excludeRules, session.label, block.block_id)) continue;
       panes.push(
         describePane(
           {
@@ -368,12 +410,17 @@ const restore = (file: string, apply: boolean): RestoreResult => {
   if (!sessions) throw new Error("Could not reach Rex. Open the Rex app, then try again.");
   const liveSessions = new Map(sessions.map((session) => [session.session_id, session.label]));
   const ownBlock = process.env.REX_BLOCK;
+  const excludeRules = loadExcludeRules();
   const items: PlanItem[] = [];
 
   for (const pane of checkpoint.panes) {
     if (!pane.resume) continue;
     const command = `cd ${shellQuote(pane.cwd)} && ${pane.resume.map(shellQuote).join(" ")}`;
     const base = { sessionLabel: pane.sessionLabel, windowLabel: pane.windowLabel, program: pane.program, source: pane.source, command, note: pane.note };
+    if (isExcluded(excludeRules, pane.sessionLabel, pane.blockId)) {
+      items.push({ ...base, action: "skip", detail: "excluded in ~/.config/rexurrect/exclude" });
+      continue;
+    }
     if (pane.blockId === ownBlock) {
       items.push({ ...base, action: "skip", detail: "this pane is running rexurrect; run the command yourself" });
       continue;
@@ -422,6 +469,42 @@ const status = () => {
   };
 };
 
+const sleepMs = (ms: number): void => {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+};
+
+/**
+ * For an unattended Mac (run at login by a LaunchAgent): right after a reboot,
+ * open Rex, wait for its server, and resume the panes from the pre-boot
+ * checkpoint. Does nothing when the Mac booted long ago, when there is no
+ * checkpoint from before this boot, or when it already ran for this boot.
+ */
+const autorestore = (): void => {
+  const boot = bootTime();
+  const bootKey = boot.toISOString().slice(0, 16);
+  if (Date.now() - boot.getTime() > AUTORESTORE_WITHIN_MS) return console.log("Booted over 30 minutes ago; nothing to do.");
+  if (existsSync(AUTORESTORE_MARKER) && readFileSync(AUTORESTORE_MARKER, "utf8").trim() === bootKey) {
+    return console.log("Already restored after this boot.");
+  }
+  const file = defaultRestoreFile();
+  if (!existsSync(file) || Date.parse(loadCheckpoint(file).savedAt) >= boot.getTime()) {
+    return console.log("No checkpoint from before this boot; nothing to restore.");
+  }
+  try {
+    execFileSync("open", ["-g", "-b", REX_BUNDLE_ID], { stdio: "ignore" });
+  } catch {
+    console.log("Could not open Rex.app; waiting for its server anyway.");
+  }
+  // Rex has no "server ready" signal, so retry a cheap command a bounded number of times (10 minutes).
+  for (let attempt = 0; attempt < REX_WAIT_ATTEMPTS && !rex("ls", "--json"); attempt++) sleepMs(REX_WAIT_INTERVAL_MS);
+  // Give Rex a moment to finish restoring its own panes before typing into them.
+  sleepMs(REX_WAIT_INTERVAL_MS * 2);
+  mkdirSync(STATE_DIR, { recursive: true });
+  writeFileSync(AUTORESTORE_MARKER, bootKey);
+  console.log(new Date().toISOString());
+  printRestore(restore(file, true));
+};
+
 const main = (): void => {
   const [command = "save", ...rest] = process.argv.slice(2);
   const apply = rest.includes("--apply");
@@ -433,11 +516,12 @@ const main = (): void => {
     const result = restore(file ?? defaultRestoreFile(), apply);
     return json ? console.log(JSON.stringify(result)) : printRestore(result);
   }
+  if (command === "autorestore") return autorestore();
   if (command === "status") {
     const result = status();
     return console.log(json ? JSON.stringify(result) : JSON.stringify(result, null, 2));
   }
-  console.log("Usage: rexurrect save | show [FILE] | restore [FILE] [--apply] [--json] | status [--json]");
+  console.log("Usage: rexurrect save | show [FILE] | restore [FILE] [--apply] [--json] | status [--json] | autorestore");
   process.exitCode = 1;
 };
 

@@ -5,3 +5,4 @@
 - The CLI always calls `rex --autostart=false`: a scheduled save must never start a Rex server.
 - Restore never types into a pane that is already running a program.
 - Check a change with `node bin/rexurrect.ts restore` (a dry run) before `--apply`.
+- Excluded panes (`~/.config/rexurrect/exclude`) are never saved or typed into; test exclude and `autorestore` with a throwaway `HOME` and an exclude of `*`.
