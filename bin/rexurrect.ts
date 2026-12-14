@@ -878,14 +878,39 @@ const loadSeen = (): Set<string> => {
   return new Set();
 };
 
+const SEEN_LOCK = `${SEEN_FILE}.lock`;
+
+/** Adds keys to the per-boot list. Saves and dry runs don't take the restore lock, so the
+ * read-merge-write runs under its own short exclusive lock and no writer drops another's keys. */
 const rememberOpenSinceBoot = (keys: Iterable<string>): void => {
-  const seen = loadSeen();
-  const before = seen.size;
-  for (const key of keys) seen.add(key);
-  if (seen.size === before && existsSync(SEEN_FILE)) return;
+  const adding = [...keys];
   try {
     mkdirSync(STATE_DIR, { recursive: true });
-    writeFileAtomic(SEEN_FILE, JSON.stringify({ boot: bootSeconds(), keys: [...seen] }));
+    for (let attempt = 0; attempt < 50; attempt++) {
+      try {
+        writeFileSync(SEEN_LOCK, String(process.pid), { flag: "wx" });
+      } catch {
+        // Held: wait briefly, and clear it only if its writer died long ago.
+        try {
+          if (Date.now() - statSync(SEEN_LOCK).mtimeMs > 10_000) unlinkSync(SEEN_LOCK);
+        } catch {
+          // gone already
+        }
+        sleepMs(50);
+        continue;
+      }
+      try {
+        const seen = loadSeen();
+        const before = seen.size;
+        for (const key of adding) seen.add(key);
+        if (seen.size !== before || !existsSync(SEEN_FILE)) {
+          writeFileAtomic(SEEN_FILE, JSON.stringify({ boot: bootSeconds(), keys: [...seen] }));
+        }
+      } finally {
+        unlinkSync(SEEN_LOCK);
+      }
+      return;
+    }
   } catch {
     // best effort: checkpoints after the boot cover the same ground
   }
@@ -1047,7 +1072,7 @@ const printRestore = (result: RestoreResult): void => {
     const where = item.detail === "same pane" ? "" : ` (${item.detail})`;
     console.log(`${label} ${result.applied ? "ran" : "would run"}${where}: ${item.command}`);
   }
-  if (!result.applied) console.log("\nNothing was sent. Add --apply to run these.");
+  if (!result.applied) console.log("\nNothing was sent (only which tabs are open was noted). Add --apply to run these.");
 };
 
 /** Last save, boot time, and which checkpoint restore would use. */
@@ -1151,6 +1176,7 @@ const main = (): void => {
     return console.log(json ? JSON.stringify(result) : JSON.stringify(result, null, 2));
   }
   console.log("Usage: rexurrect save | show [FILE] | restore [FILE] [--apply] [--reopen-closed] [--json] | status [--json] | autorestore");
+  console.log("A restore without --apply types nothing, but records which conversations are open (open-since-boot.json).");
   process.exitCode = 1;
 };
 
