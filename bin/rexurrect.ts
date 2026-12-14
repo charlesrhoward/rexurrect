@@ -187,6 +187,18 @@ const findCodexThread = (
   return { id: newest.id, source: "codex-guess", note: "no title match; newest thread in this folder" };
 };
 
+const VERSION_NAMED = /^\d+\.\d+/;
+
+/**
+ * The program's name. Some installers name the binary after its version
+ * (Claude Code's native build runs as "2.1.346"); use argv[0] then.
+ */
+const programName = (foreground: RexProcess["foreground"]): string => {
+  if (!foreground) return "shell";
+  if (!VERSION_NAMED.test(foreground.name)) return foreground.name;
+  return processArgv(foreground.pid)[0]?.split("/").pop() || foreground.name;
+};
+
 /** Work out the resume command for one pane. */
 const describePane = (
   base: Omit<PaneRecord, "cwd" | "program" | "title" | "resume" | "source">,
@@ -196,7 +208,7 @@ const describePane = (
   const foreground = callBlock<RexProcess>(sessionId, blockId, "process")?.foreground;
   const pwd = callBlock<{ pwd?: string }>(sessionId, blockId, "pwd")?.pwd ?? homedir();
   const title = callBlock<{ title?: string }>(sessionId, blockId, "title")?.title ?? "";
-  const program = foreground?.name ?? "shell";
+  const program = programName(foreground);
   const cwd = foreground?.cwd ?? pwd;
   const pane = { ...base, cwd, program, title };
 
@@ -366,7 +378,8 @@ const resolveTarget = (
     if (blocks.some((block) => block.block_id === pane.blockId)) {
       const foreground = callBlock<RexProcess>(sessionId, pane.blockId, "process")?.foreground;
       if (foreground && !SHELLS.has(foreground.name)) {
-        return { skip: foreground.name === pane.program ? `already running ${pane.program}` : `busy running ${foreground.name}` };
+        const running = programName(foreground);
+        return { skip: running === pane.program ? `already running ${pane.program}` : `busy running ${running}` };
       }
       return { sessionId, blockId: pane.blockId, created: "" };
     }
