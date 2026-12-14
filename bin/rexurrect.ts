@@ -387,7 +387,79 @@ const pruneCheckpoints = (): void => {
   }
 };
 
-const bootTime = (): Date => new Date(Date.now() - uptime() * 1000);
+/** Boot time from the kernel, so every caller (and the app) gets the same value to the second. */
+const bootTime = (): Date => {
+  try {
+    const seconds = Number(execFileSync("sysctl", ["-n", "kern.boottime"], { encoding: "utf8" }).match(/sec = (\d+)/)?.[1]);
+    if (seconds > 0) return new Date(seconds * 1000);
+  } catch {
+    // fall through to uptime
+  }
+  return new Date(Date.now() - uptime() * 1000);
+};
+
+/** Marks this boot as restored, so the login auto-restore doesn't run again after a manual Resume. */
+const markRestoredThisBoot = (): void => {
+  mkdirSync(STATE_DIR, { recursive: true });
+  writeFileSync(AUTORESTORE_MARKER, bootTime().toISOString().slice(0, 16));
+};
+
+const RESTORE_LOCK = join(STATE_DIR, "restore.lock");
+const RESTORE_LOCK_STALE_MS = 15 * 60 * 1000;
+
+const isAlive = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+};
+
+/** Whether a live restore (this boot, process alive, under 15 minutes old) holds the lock. */
+const restoreLockIsLive = (): boolean => {
+  try {
+    const held = JSON.parse(readFileSync(RESTORE_LOCK, "utf8")) as { pid?: number; boot?: string; at?: number };
+    return typeof held.pid === "number" && isAlive(held.pid) &&
+      held.boot === bootTime().toISOString() && Date.now() - (held.at ?? 0) < RESTORE_LOCK_STALE_MS;
+  } catch {
+    return false;
+  }
+};
+
+const restoredThisBoot = (): boolean =>
+  existsSync(AUTORESTORE_MARKER) && readFileSync(AUTORESTORE_MARKER, "utf8").trim() === bootTime().toISOString().slice(0, 16);
+
+/**
+ * One restore at a time: the app's Resume and the login auto-restore used to run side by side
+ * and each opened its own tab for the same conversation. Returns a release function, or
+ * undefined while another live restore holds the lock. A lock from an earlier boot, a dead
+ * process or older than 15 minutes is stale.
+ */
+const acquireRestoreLock = (): (() => void) | undefined => {
+  mkdirSync(STATE_DIR, { recursive: true });
+  const mine = JSON.stringify({ pid: process.pid, boot: bootTime().toISOString(), at: Date.now() });
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      writeFileSync(RESTORE_LOCK, mine, { flag: "wx" });
+      return () => {
+        try {
+          if (readFileSync(RESTORE_LOCK, "utf8") === mine) unlinkSync(RESTORE_LOCK);
+        } catch {
+          // already gone
+        }
+      };
+    } catch {
+      try {
+        if (restoreLockIsLive()) return undefined;
+        unlinkSync(RESTORE_LOCK);
+      } catch {
+        // removed or rewritten between our reads: try again
+      }
+    }
+  }
+  return undefined;
+};
 
 /** The checkpoint restore uses by default: newest saved before the last boot, else latest. */
 const defaultRestoreFile = (): string => {
@@ -418,6 +490,40 @@ const shellQuote = (arg: string): string => (/^[\w@%+=:,./-]+$/.test(arg) ? arg 
 
 const BLOCK_ID = /block:[0-9a-f-]{36}/;
 const SESSION_ID = /session:[0-9a-f-]{36}/;
+
+/** The conversation a resume command opens: `claude --resume <id>` or `codex resume <id>`. */
+const CONVERSATION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const conversationId = (command: string[]): string | undefined => {
+  for (let index = 0; index + 1 < command.length; index++) {
+    if (!["--resume", "-r", "resume"].includes(command[index])) continue;
+    const id = command[index + 1];
+    if (CONVERSATION_ID.test(id)) return id.toLowerCase();
+  }
+  return undefined;
+};
+
+/**
+ * Conversation ids already open in any pane of any Rex session: from each pane's command line,
+ * and for Claude also from its session file (a Claude that Rex relaunched may carry no id).
+ */
+const runningConversations = (sessionIds: string[]): Set<string> => {
+  const open = new Set<string>();
+  for (const sessionId of sessionIds) {
+    const blocks = rexJson<{ blocks: { block_id: string }[] }>("block", "ls", "-s", sessionId, "--json")?.blocks ?? [];
+    for (const { block_id: blockId } of blocks) {
+      const foreground = callBlock<RexProcess>(sessionId, blockId, "process")?.foreground;
+      if (!foreground || SHELLS.has(foreground.name)) continue;
+      const id = conversationId(processArgv(foreground.pid));
+      if (id) open.add(id);
+      if (programName(foreground) === "claude") {
+        const fromFile = claudeResumeFromFile(foreground.pid, ["claude"]);
+        const fileId = fromFile && conversationId(fromFile.command);
+        if (fileId) open.add(fileId);
+      }
+    }
+  }
+  return open;
+};
 
 /** Where a pane's resume command should go now: its old block, or a new one. */
 const resolveTarget = (
@@ -472,12 +578,26 @@ interface RestoreResult {
   items: PlanItem[];
 }
 
-/** Work out, and with apply carry out, the resume command for every saved pane. */
+/**
+ * Work out, and with apply carry out, the resume command for every saved pane. A conversation
+ * already open in any pane is skipped, so a second restore never opens a duplicate tab.
+ */
 const restore = (file: string, apply: boolean): RestoreResult => {
+  const release = apply ? acquireRestoreLock() : () => {};
+  if (!release) throw new Error("Another restore is running (Restore at Login?). Wait for it to finish, then try again.");
+  try {
+    return restoreUnlocked(file, apply);
+  } finally {
+    release();
+  }
+};
+
+const restoreUnlocked = (file: string, apply: boolean): RestoreResult => {
   const checkpoint = loadCheckpoint(file);
   const sessions = rexJson<{ sessions: { session_id: string; label: string }[] }>("ls", "--json")?.sessions;
   if (!sessions) throw new Error("Could not reach Rex. Open the Rex app, then try again.");
   const liveSessions = new Map(sessions.map((session) => [session.session_id, session.label]));
+  const openConversations = runningConversations([...liveSessions.keys()]);
   const ownBlock = process.env.REX_BLOCK;
   const excludeRules = loadExcludeRules();
   const items: PlanItem[] = [];
@@ -494,6 +614,11 @@ const restore = (file: string, apply: boolean): RestoreResult => {
       items.push({ ...base, action: "skip", detail: "this pane is running rexurrect; run the command yourself" });
       continue;
     }
+    const id = conversationId(pane.resume);
+    if (id && openConversations.has(id)) {
+      items.push({ ...base, action: "skip", detail: "conversation already open in a tab" });
+      continue;
+    }
     const target = resolveTarget(pane, liveSessions, apply);
     if ("skip" in target) {
       items.push({ ...base, action: "skip", detail: target.skip });
@@ -503,8 +628,11 @@ const restore = (file: string, apply: boolean): RestoreResult => {
       rex("send", "-s", target.sessionId, "-b", target.blockId, command);
       rex("send-key", "-s", target.sessionId, "-b", target.blockId, "enter");
     }
+    if (id) openConversations.add(id);
     items.push({ ...base, action: "run", detail: target.created || "same pane" });
   }
+  // A manual Resume of the pre-boot checkpoint counts as this boot's restore.
+  if (apply && Date.parse(checkpoint.savedAt) < bootTime().getTime()) markRestoredThisBoot();
   return { file, savedAt: checkpoint.savedAt, applied: apply, items };
 };
 
@@ -535,6 +663,8 @@ const status = () => {
     restoreSavedAt: restoreFrom?.savedAt ?? null,
     checkpoints: listCheckpoints().length,
     stateDir: STATE_DIR,
+    restoredThisBoot: restoredThisBoot(),
+    restoreRunning: restoreLockIsLive(),
   };
 };
 
@@ -550,27 +680,35 @@ const sleepMs = (ms: number): void => {
  */
 const autorestore = (): void => {
   const boot = bootTime();
-  const bootKey = boot.toISOString().slice(0, 16);
-  if (Date.now() - boot.getTime() > AUTORESTORE_WITHIN_MS) return console.log("Booted over 30 minutes ago; nothing to do.");
-  if (existsSync(AUTORESTORE_MARKER) && readFileSync(AUTORESTORE_MARKER, "utf8").trim() === bootKey) {
-    return console.log("Already restored after this boot.");
-  }
+  const log = (message: string) => console.log(`${new Date().toISOString()} ${message}`);
+  if (Date.now() - boot.getTime() > AUTORESTORE_WITHIN_MS) return log("Booted over 30 minutes ago; nothing to do.");
+  if (restoredThisBoot()) return log("Already restored after this boot.");
   const file = defaultRestoreFile();
   if (!existsSync(file) || Date.parse(loadCheckpoint(file).savedAt) >= boot.getTime()) {
-    return console.log("No checkpoint from before this boot; nothing to restore.");
+    return log("No checkpoint from before this boot; nothing to restore.");
   }
   try {
     execFileSync("open", ["-g", "-b", REX_BUNDLE_ID], { stdio: "ignore" });
   } catch {
-    console.log("Could not open Rex.app; waiting for its server anyway.");
+    log("Could not open Rex.app; waiting for its server anyway.");
   }
   // Rex has no "server ready" signal, so retry a cheap command a bounded number of times (10 minutes).
-  for (let attempt = 0; attempt < REX_WAIT_ATTEMPTS && !rex("ls", "--json"); attempt++) sleepMs(REX_WAIT_INTERVAL_MS);
+  log("Waiting for Rex's server…");
+  const started = Date.now();
+  let answered = Boolean(rex("ls", "--json"));
+  for (let attempt = 1; !answered && attempt < REX_WAIT_ATTEMPTS; attempt++) {
+    sleepMs(REX_WAIT_INTERVAL_MS);
+    answered = Boolean(rex("ls", "--json"));
+    if (attempt % 12 === 0) log(`Still waiting for Rex's server (${Math.round((Date.now() - started) / 1000)} s).`);
+  }
+  if (!answered) return log("Rex's server never answered; nothing restored. Use Resume in the Rexurrect menu.");
+  log(`Rex answered after ${Math.round((Date.now() - started) / 1000)} s.`);
   // Give Rex a moment to finish restoring its own panes before typing into them.
   sleepMs(REX_WAIT_INTERVAL_MS * 2);
-  mkdirSync(STATE_DIR, { recursive: true });
-  writeFileSync(AUTORESTORE_MARKER, bootKey);
-  console.log(new Date().toISOString());
+  // A manual Resume may have run (or be running) meanwhile: wait for it, then skip if it finished.
+  for (let attempt = 0; restoreLockIsLive() && attempt < REX_WAIT_ATTEMPTS; attempt++) sleepMs(REX_WAIT_INTERVAL_MS);
+  if (restoredThisBoot()) return log("Resume already ran from the app; nothing to do.");
+  log("Restoring.");
   printRestore(restore(file, true));
 };
 

@@ -19,6 +19,7 @@ private let autoSaveLabel = "io.github.charlesrhoward.rexurrect.autosave"
 private let autoRestoreLabel = "io.github.charlesrhoward.rexurrect.autorestore"
 private let autoRestoreKey = "wantsAutoRestore"
 private let autoOpenWithinSecondsOfBoot: TimeInterval = 30 * 60
+private let autoRestoreGiveUpSeconds: TimeInterval = 12 * 60
 private let fallbackMenuBarSymbol = "arrow.triangle.2.circlepath"
 private let menuBarIconSize = NSSize(width: 18, height: 18)
 private let openAtLoginKey = "wantsOpenAtLogin"
@@ -113,6 +114,9 @@ struct CheckpointStatus: Decodable {
     let bootTime: String
     let restoreFile: String?
     let restoreSavedAt: String?
+    // Absent from older CLIs.
+    let restoredThisBoot: Bool?
+    let restoreRunning: Bool?
 }
 
 struct PlanItem: Decodable, Identifiable {
@@ -196,6 +200,7 @@ final class CheckpointModel: ObservableObject {
     @Published var planError: String?
     @Published var lastMessage: String?
     @Published var isBusy = false
+    private var waitingForAutoRestore = false
     @Published var autoSaveEnabled = BackgroundAgent.isEnabled(autoSaveLabel)
     @Published var autoRestoreEnabled = BackgroundAgent.isEnabled(autoRestoreLabel)
     @Published var openAtLogin = SMAppService.mainApp.status == .enabled
@@ -217,10 +222,31 @@ final class CheckpointModel: ObservableObject {
         await openRexIfClosed()
         await refreshStatus()
         guard shouldOfferRestoreAtLaunch() else { return }
+        // Restore at Login is bringing the panes back: don't race it with a second restore.
+        // Offer what is left once it has finished (or after 12 minutes, if it never does).
+        if autoRestoreEnabled, status?.restoredThisBoot != true {
+            waitingForAutoRestore = true
+            lastMessage = "Restore at Login is bringing your panes back…"
+            DispatchQueue.main.asyncAfter(deadline: .now() + autoRestoreGiveUpSeconds) { [weak self] in
+                Task { await self?.finishWaitingForAutoRestore() }
+            }
+            return
+        }
+        await offerRestoreIfAnythingLeft()
+    }
+
+    private func offerRestoreIfAnythingLeft() async {
         await loadPlan()
         // Rex may have brought every conversation back itself: then there is nothing to ask.
         guard pendingCount > 0 || planError != nil else { return }
         showRestoreWindow()
+    }
+
+    private func finishWaitingForAutoRestore() async {
+        guard waitingForAutoRestore else { return }
+        waitingForAutoRestore = false
+        lastMessage = nil
+        await offerRestoreIfAnythingLeft()
     }
 
     /// Auto-save and Open at Login default to on the first time the app runs.
@@ -327,6 +353,9 @@ final class CheckpointModel: ObservableObject {
 
     func refreshStatus() async {
         if case .success(let value) = await runCheckpointJSON(CheckpointStatus.self, ["status"]) { status = value }
+        if waitingForAutoRestore, status?.restoredThisBoot == true, status?.restoreRunning != true {
+            await finishWaitingForAutoRestore()
+        }
     }
 
     func saveNow() async {
