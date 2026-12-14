@@ -37,7 +37,7 @@ Nothing was sent. Add --apply to run these.
 
 ## Install
 
-Requires macOS 14+, [Rex](https://rex.superlogical.com), Node 22.18+, and the Xcode Command Line Tools to build the app.
+Requires macOS 14+, [Rex](https://rex.superlogical.com), Node 22.6+, and the Xcode Command Line Tools to build the app.
 
 ```sh
 git clone https://github.com/charlesrhoward/rexurrect.git

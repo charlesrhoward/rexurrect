@@ -6,4 +6,10 @@ rex_dir="$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versio
 node_dirs=("$HOME"/.nvm/versions/node/v2[2-9].*/bin(N))
 node_dir=${node_dirs:+$(print -l $node_dirs | sort -V | tail -1)}
 export PATH="$HOME/.local/bin:$rex_dir:${node_dir:+$node_dir:}/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
-exec node --disable-warning=ExperimentalWarning "${0:A:h}/rexurrect.ts" "$@"
+# Node 22.6-22.17 and 23.0-23.5 strip TypeScript types only behind a flag.
+flags=(--disable-warning=ExperimentalWarning --disable-warning=MODULE_TYPELESS_PACKAGE_JSON)
+version=(${(s:.:)${$(node -v 2>/dev/null)#v}})
+if (( ${version[1]:-0} == 22 && ${version[2]:-0} < 18 || ${version[1]:-0} == 23 && ${version[2]:-0} < 6 )); then
+  flags+=(--experimental-strip-types)
+fi
+exec node $flags "${0:A:h}/rexurrect.ts" "$@"
