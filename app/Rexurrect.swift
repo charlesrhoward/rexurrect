@@ -146,6 +146,9 @@ final class CheckpointModel: ObservableObject {
         await openRexIfClosed()
         await refreshStatus()
         guard shouldOfferRestoreAtLaunch() else { return }
+        await loadPlan()
+        // Rex may have brought every conversation back itself: then there is nothing to ask.
+        guard pendingCount > 0 || planError != nil else { return }
         showRestoreWindow()
     }
 
@@ -185,11 +188,13 @@ final class CheckpointModel: ObservableObject {
 
     var isRexRunning: Bool { !NSRunningApplication.runningApplications(withBundleIdentifier: rexBundleID).isEmpty }
 
-    /// Opens Rex.app when it is not running, then waits until its server answers.
+    /// Opens Rex.app when it is not running, and waits until its server answers.
     /// - Parameter bringToFront: true shows Rex; false opens it behind the restore window.
     func openRexIfClosed(bringToFront: Bool = false) async {
         if isRexRunning {
             if bringToFront { NSRunningApplication.runningApplications(withBundleIdentifier: rexBundleID).first?.activate() }
+            // At login Rex can be open seconds before its server answers.
+            _ = await waitForRexServer()
             return
         }
         guard let rexURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: rexBundleID) else {
