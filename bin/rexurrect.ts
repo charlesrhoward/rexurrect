@@ -408,6 +408,13 @@ const isThisBoot = (seconds: number | undefined): boolean =>
   typeof seconds === "number" && Math.abs(seconds - bootSeconds()) <= BOOT_TOLERANCE_S;
 const bootTime = (): Date => new Date(bootSeconds() * 1000);
 
+/** Replace a file by rename, so the app's folder watcher (which sees entries, not contents) notices. */
+const writeFileAtomic = (path: string, text: string): void => {
+  const temp = `${path}.${process.pid}.tmp`;
+  writeFileSync(temp, text);
+  renameSync(temp, path);
+};
+
 /** Marker contents: boot epoch seconds. Older versions wrote "YYYY-MM-DDTHH:MM" (UTC). */
 const markerBootSeconds = (text: string): number | undefined => {
   const trimmed = text.trim();
@@ -427,7 +434,7 @@ const restoredThisBoot = (): boolean => {
 /** Marks this boot as restored, so the login restore doesn't run again after a manual Resume. */
 const markRestoredThisBoot = (): void => {
   mkdirSync(STATE_DIR, { recursive: true });
-  writeFileSync(AUTORESTORE_MARKER, String(bootSeconds()));
+  writeFileAtomic(AUTORESTORE_MARKER, String(bootSeconds()));
 };
 
 /** Written by every exit of the login restore, so the app knows to stop waiting for it. */
@@ -562,13 +569,13 @@ const loadRestoreRecord = (): RestoreRecord => {
   return { boot: bootSeconds(), panes: {} };
 };
 
-const saveRestoreRecord = (record: RestoreRecord): void => {
-  const temp = `${RESTORE_RECORD}.${process.pid}.tmp`;
-  writeFileSync(temp, JSON.stringify(record, null, 2));
-  renameSync(temp, RESTORE_RECORD);
-};
+const saveRestoreRecord = (record: RestoreRecord): void => writeFileAtomic(RESTORE_RECORD, JSON.stringify(record, null, 2));
 
-const recordKey = (file: string, pane: PaneRecord): string => `${file}#${pane.blockId}`;
+/** Keyed by the checkpoint's save time, so latest.json and its dated copy share entries. */
+const recordKey = (checkpoint: Checkpoint, pane: PaneRecord): string => `${checkpoint.savedAt}#${pane.blockId}`;
+
+/** How long a resume that was sent counts as "starting" even while its tab still shows a shell. */
+const RESUME_START_GRACE_MS = 3 * 60 * 1000;
 
 /** The checkpoint restore uses by default: newest saved before the last boot, else latest. */
 const defaultRestoreFile = (): string => {
@@ -624,10 +631,25 @@ const conversationId = (command: string[]): string | undefined => {
 
 /** The conversation a running agent has open now. Claude's session file wins over its command
  * line, which still shows the old id after /clear or an in-app /resume. */
+const sameWhitespace = (text: string): string => text.trim().replace(/\s+/g, " ");
+
+/** A session file left by a crashed Claude whose pid was reused must not count: match start times
+ * (Claude writes procStart in UTC, so ask ps in UTC too). */
+const sessionFileIsThisProcess = (pid: number, procStart: unknown): boolean => {
+  if (typeof procStart !== "string") return true;
+  try {
+    return sameWhitespace(execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", env: { ...process.env, TZ: "UTC" } })) === sameWhitespace(procStart);
+  } catch {
+    return false;
+  }
+};
+
 const openConversation = (pid: number): string | undefined => {
   try {
-    const session = JSON.parse(readFileSync(join(CLAUDE_SESSIONS_DIR, `${pid}.json`), "utf8")) as { sessionId?: unknown };
-    if (typeof session.sessionId === "string" && CONVERSATION_ID.test(session.sessionId)) return session.sessionId.toLowerCase();
+    const session = JSON.parse(readFileSync(join(CLAUDE_SESSIONS_DIR, `${pid}.json`), "utf8")) as { sessionId?: unknown; procStart?: unknown };
+    if (typeof session.sessionId === "string" && CONVERSATION_ID.test(session.sessionId) && sessionFileIsThisProcess(pid, session.procStart)) {
+      return session.sessionId.toLowerCase();
+    }
   } catch {
     // not a Claude, or no session file
   }
@@ -719,10 +741,18 @@ const restore = (file: string, apply: boolean, onlyOnce = false): RestoreResult 
   }
 };
 
-const blockExists = (sessionId: string, blockId: string): boolean =>
-  (rexJson<{ blocks: { block_id: string }[] }>("block", "ls", "-s", sessionId, "--json")?.blocks ?? []).some(
-    (block) => block.block_id === blockId,
-  );
+/**
+ * Whether an earlier resume this boot still stands: its tab exists and is running something,
+ * or it was sent under 3 minutes ago and may still be starting. A tab back at its shell after
+ * that (the agent failed or quit) can be resumed again.
+ */
+const earlierResumeStands = (earlier: { sessionId: string; blockId: string; at: string }): boolean => {
+  const blocks = rexJson<{ blocks: { block_id: string }[] }>("block", "ls", "-s", earlier.sessionId, "--json")?.blocks ?? [];
+  if (!blocks.some((block) => block.block_id === earlier.blockId)) return false;
+  if (Date.now() - Date.parse(earlier.at) < RESUME_START_GRACE_MS) return true;
+  const foreground = callBlock<RexProcess>(earlier.sessionId, earlier.blockId, "process")?.foreground;
+  return Boolean(foreground && !SHELLS.has(foreground.name));
+};
 
 const restoreUnlocked = (file: string, apply: boolean): RestoreResult => {
   const checkpoint = loadCheckpoint(file);
@@ -752,8 +782,8 @@ const restoreUnlocked = (file: string, apply: boolean): RestoreResult => {
       items.push({ ...base, action: "skip", detail: "conversation already open in a tab" });
       continue;
     }
-    const earlier = record.panes[recordKey(file, pane)];
-    if (earlier && blockExists(earlier.sessionId, earlier.blockId)) {
+    const earlier = record.panes[recordKey(checkpoint, pane)];
+    if (earlier && earlierResumeStands(earlier)) {
       items.push({ ...base, action: "skip", detail: `already resumed at ${earlier.at.slice(11, 16)} UTC` });
       continue;
     }
@@ -765,7 +795,7 @@ const restoreUnlocked = (file: string, apply: boolean): RestoreResult => {
     if (apply) {
       rex("send", "-s", target.sessionId, "-b", target.blockId, command);
       rex("send-key", "-s", target.sessionId, "-b", target.blockId, "enter");
-      record.panes[recordKey(file, pane)] = { sessionId: target.sessionId, blockId: target.blockId, at: new Date().toISOString() };
+      record.panes[recordKey(checkpoint, pane)] = { sessionId: target.sessionId, blockId: target.blockId, at: new Date().toISOString() };
       saveRestoreRecord(record);
     }
     if (id) openConversations.add(id);
@@ -829,7 +859,7 @@ const autorestore = (): void => {
   } finally {
     // Every exit, even a throw, tells the app to stop waiting.
     mkdirSync(STATE_DIR, { recursive: true });
-    writeFileSync(AUTORESTORE_FINISHED, JSON.stringify({ boot: bootSeconds(), outcome, at: new Date().toISOString() }));
+    writeFileAtomic(AUTORESTORE_FINISHED, JSON.stringify({ boot: bootSeconds(), outcome, at: new Date().toISOString() }));
   }
 };
 
@@ -848,7 +878,8 @@ const autorestoreThisBoot = (boot: Date, log: (message: string) => void): string
   log("Waiting for Rex's server…");
   const started = Date.now();
   let answered = Boolean(rex("ls", "--json"));
-  for (let attempt = 1; !answered && attempt < REX_WAIT_ATTEMPTS; attempt++) {
+  const waitLimitMs = REX_WAIT_ATTEMPTS * REX_WAIT_INTERVAL_MS;
+  for (let attempt = 1; !answered && attempt < REX_WAIT_ATTEMPTS && Date.now() - started < waitLimitMs; attempt++) {
     sleepMs(REX_WAIT_INTERVAL_MS);
     answered = Boolean(rex("ls", "--json"));
     if (attempt % 12 === 0) log(`Still waiting for Rex's server (${Math.round((Date.now() - started) / 1000)} s).`);

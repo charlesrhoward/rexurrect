@@ -203,6 +203,7 @@ final class CheckpointModel: ObservableObject {
     @Published var isBusy = false
     private var waitingForAutoRestore = false
     private var statusGeneration = 0
+    private var appliedStatusGeneration = 0
     @Published var autoSaveEnabled = BackgroundAgent.isEnabled(autoSaveLabel)
     @Published var autoRestoreEnabled = BackgroundAgent.isEnabled(autoRestoreLabel)
     @Published var openAtLogin = SMAppService.mainApp.status == .enabled
@@ -376,12 +377,16 @@ final class CheckpointModel: ObservableObject {
     }
 
     func refreshStatus() async {
-        // Overlapping refreshes (launch + folder watcher) can finish out of order: keep the newest.
+        // Overlapping refreshes (launch + folder watcher) can finish out of order. Apply a result
+        // unless a newer one was already applied, so the first answer is never thrown away.
         statusGeneration += 1
         let generation = statusGeneration
         let result = await runCheckpointJSON(CheckpointStatus.self, ["status"])
-        guard generation == statusGeneration else { return }
-        if case .success(let value) = result { status = value }
+        guard generation > appliedStatusGeneration else { return }
+        if case .success(let value) = result {
+            status = value
+            appliedStatusGeneration = generation
+        }
         if waitingForAutoRestore, autoRestoreSettled {
             await finishWaitingForAutoRestore()
         }
