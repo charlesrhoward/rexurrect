@@ -117,6 +117,7 @@ struct CheckpointStatus: Decodable {
     // Absent from older CLIs.
     let restoredThisBoot: Bool?
     let restoreRunning: Bool?
+    let autoRestoreFinished: Bool?
 }
 
 struct PlanItem: Decodable, Identifiable {
@@ -201,6 +202,7 @@ final class CheckpointModel: ObservableObject {
     @Published var lastMessage: String?
     @Published var isBusy = false
     private var waitingForAutoRestore = false
+    private var statusGeneration = 0
     @Published var autoSaveEnabled = BackgroundAgent.isEnabled(autoSaveLabel)
     @Published var autoRestoreEnabled = BackgroundAgent.isEnabled(autoRestoreLabel)
     @Published var openAtLogin = SMAppService.mainApp.status == .enabled
@@ -224,15 +226,37 @@ final class CheckpointModel: ObservableObject {
         guard shouldOfferRestoreAtLaunch() else { return }
         // Restore at Login is bringing the panes back: don't race it with a second restore.
         // Offer what is left once it has finished (or after 12 minutes, if it never does).
-        if autoRestoreEnabled, status?.restoredThisBoot != true {
+        if autoRestoreEnabled, !autoRestoreSettled {
             waitingForAutoRestore = true
             lastMessage = "Restore at Login is bringing your panes back…"
-            DispatchQueue.main.asyncAfter(deadline: .now() + autoRestoreGiveUpSeconds) { [weak self] in
-                Task { await self?.finishWaitingForAutoRestore() }
-            }
+            scheduleAutoRestoreFallback(after: autoRestoreGiveUpSeconds)
+            // The login restore may have finished between the first status read and now.
+            await refreshStatus()
             return
         }
         await offerRestoreIfAnythingLeft()
+    }
+
+    /// The login restore has finished (restored, gave up, or found nothing) and no restore runs.
+    private var autoRestoreSettled: Bool {
+        guard let status else { return false }
+        return status.restoreRunning != true && (status.restoredThisBoot == true || status.autoRestoreFinished == true)
+    }
+
+    /// If the login restore never reports back, offer Resume anyway; never while a restore runs.
+    private func scheduleAutoRestoreFallback(after seconds: TimeInterval) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
+            Task { @MainActor in
+                guard let self, self.waitingForAutoRestore else { return }
+                await self.refreshStatus()
+                guard self.waitingForAutoRestore else { return }
+                if self.status?.restoreRunning == true {
+                    self.scheduleAutoRestoreFallback(after: 120)
+                    return
+                }
+                await self.finishWaitingForAutoRestore()
+            }
+        }
     }
 
     private func offerRestoreIfAnythingLeft() async {
@@ -352,8 +376,13 @@ final class CheckpointModel: ObservableObject {
     }
 
     func refreshStatus() async {
-        if case .success(let value) = await runCheckpointJSON(CheckpointStatus.self, ["status"]) { status = value }
-        if waitingForAutoRestore, status?.restoredThisBoot == true, status?.restoreRunning != true {
+        // Overlapping refreshes (launch + folder watcher) can finish out of order: keep the newest.
+        statusGeneration += 1
+        let generation = statusGeneration
+        let result = await runCheckpointJSON(CheckpointStatus.self, ["status"])
+        guard generation == statusGeneration else { return }
+        if case .success(let value) = result { status = value }
+        if waitingForAutoRestore, autoRestoreSettled {
             await finishWaitingForAutoRestore()
         }
     }
@@ -386,7 +415,8 @@ final class CheckpointModel: ObservableObject {
             lastMessage = "Resumed \(resumed) pane\(resumed == 1 ? "" : "s")"
             await openRexIfClosed(bringToFront: true)
         case .failure(let error):
-            planError = error.localizedDescription
+            // lastMessage, not planError: the plan reload below would clear planError at once.
+            lastMessage = error.localizedDescription
         }
         isBusy = false
         await loadPlan()

@@ -35,7 +35,7 @@
  *   relaunch     Unknown program: runs the same command line again.
  */
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync, copyFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync, copyFileSync } from "node:fs";
 import { homedir, uptime } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -78,6 +78,7 @@ const AUTORESTORE_WITHIN_MS = 30 * 60 * 1000;
 const REX_WAIT_ATTEMPTS = 120;
 const REX_WAIT_INTERVAL_MS = 5000;
 const REX_BUNDLE_ID = "com.superlogical.rex";
+const REX_CALL_TIMEOUT_MS = 20_000;
 const LATEST = join(STATE_DIR, "latest.json");
 const CODEX_DB = join(homedir(), ".codex/state_5.sqlite");
 const CLAUDE_SESSIONS_DIR = join(homedir(), ".claude/sessions");
@@ -94,7 +95,8 @@ const KEEP_AT_LEAST = 50;
  */
 const rex = (...args: string[]): string => {
   try {
-    return execFileSync("rex", ["--autostart=false", ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+    // A stalled Rex server must not hang a save or the login restore.
+    return execFileSync("rex", ["--autostart=false", ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: REX_CALL_TIMEOUT_MS });
   } catch {
     return "";
   }
@@ -387,25 +389,60 @@ const pruneCheckpoints = (): void => {
   }
 };
 
-/** Boot time from the kernel, so every caller (and the app) gets the same value to the second. */
-const bootTime = (): Date => {
+/**
+ * Boot time in epoch seconds from the kernel. Called by full path: the LaunchAgents and the app
+ * run with a PATH that has no /usr/sbin. Values are compared with BOOT_TOLERANCE_S, never as
+ * strings, because the uptime fallback drifts by a fraction of a second between calls.
+ */
+const bootSeconds = (): number => {
   try {
-    const seconds = Number(execFileSync("sysctl", ["-n", "kern.boottime"], { encoding: "utf8" }).match(/sec = (\d+)/)?.[1]);
-    if (seconds > 0) return new Date(seconds * 1000);
+    const seconds = Number(execFileSync("/usr/sbin/sysctl", ["-n", "kern.boottime"], { encoding: "utf8" }).match(/sec = (\d+)/)?.[1]);
+    if (seconds > 0) return seconds;
   } catch {
     // fall through to uptime
   }
-  return new Date(Date.now() - uptime() * 1000);
+  return Math.round(Date.now() / 1000 - uptime());
+};
+const BOOT_TOLERANCE_S = 60;
+const isThisBoot = (seconds: number | undefined): boolean =>
+  typeof seconds === "number" && Math.abs(seconds - bootSeconds()) <= BOOT_TOLERANCE_S;
+const bootTime = (): Date => new Date(bootSeconds() * 1000);
+
+/** Marker contents: boot epoch seconds. Older versions wrote "YYYY-MM-DDTHH:MM" (UTC). */
+const markerBootSeconds = (text: string): number | undefined => {
+  const trimmed = text.trim();
+  if (/^\d+$/.test(trimmed)) return Number(trimmed);
+  const parsed = Date.parse(`${trimmed}:00.000Z`);
+  return Number.isNaN(parsed) ? undefined : parsed / 1000;
 };
 
-/** Marks this boot as restored, so the login auto-restore doesn't run again after a manual Resume. */
+const restoredThisBoot = (): boolean => {
+  try {
+    return isThisBoot(markerBootSeconds(readFileSync(AUTORESTORE_MARKER, "utf8")));
+  } catch {
+    return false;
+  }
+};
+
+/** Marks this boot as restored, so the login restore doesn't run again after a manual Resume. */
 const markRestoredThisBoot = (): void => {
   mkdirSync(STATE_DIR, { recursive: true });
-  writeFileSync(AUTORESTORE_MARKER, bootTime().toISOString().slice(0, 16));
+  writeFileSync(AUTORESTORE_MARKER, String(bootSeconds()));
+};
+
+/** Written by every exit of the login restore, so the app knows to stop waiting for it. */
+const AUTORESTORE_FINISHED = join(STATE_DIR, "autorestore-finished.json");
+const autoRestoreFinishedThisBoot = (): boolean => {
+  try {
+    return isThisBoot((JSON.parse(readFileSync(AUTORESTORE_FINISHED, "utf8")) as { boot?: number }).boot);
+  } catch {
+    return false;
+  }
 };
 
 const RESTORE_LOCK = join(STATE_DIR, "restore.lock");
-const RESTORE_LOCK_STALE_MS = 15 * 60 * 1000;
+const RESTORE_LOCK_STALE_MS = 25 * 60 * 1000;
+const RESTORE_LOCK_UNREADABLE_GRACE_MS = 30 * 1000;
 
 const isAlive = (pid: number): boolean => {
   try {
@@ -416,50 +453,122 @@ const isAlive = (pid: number): boolean => {
   }
 };
 
-/** Whether a live restore (this boot, process alive, under 15 minutes old) holds the lock. */
-const restoreLockIsLive = (): boolean => {
+interface LockInfo {
+  pid?: number;
+  boot?: number;
+  at?: number;
+}
+
+/** A lock is live when its process is alive, it is from this boot, and it is under 25 minutes old. */
+const lockIsLive = (path: string): boolean => {
+  let text: string;
   try {
-    const held = JSON.parse(readFileSync(RESTORE_LOCK, "utf8")) as { pid?: number; boot?: string; at?: number };
-    return typeof held.pid === "number" && isAlive(held.pid) &&
-      held.boot === bootTime().toISOString() && Date.now() - (held.at ?? 0) < RESTORE_LOCK_STALE_MS;
+    text = readFileSync(path, "utf8");
   } catch {
     return false;
   }
+  try {
+    const held = JSON.parse(text) as LockInfo;
+    return typeof held.pid === "number" && isAlive(held.pid) && isThisBoot(held.boot) && Date.now() - (held.at ?? 0) < RESTORE_LOCK_STALE_MS;
+  } catch {
+    // Unparseable: only a lock being written right now could be; treat a young one as live.
+    try {
+      return Date.now() - statSync(path).mtimeMs < RESTORE_LOCK_UNREADABLE_GRACE_MS;
+    } catch {
+      return false;
+    }
+  }
 };
 
-const restoredThisBoot = (): boolean =>
-  existsSync(AUTORESTORE_MARKER) && readFileSync(AUTORESTORE_MARKER, "utf8").trim() === bootTime().toISOString().slice(0, 16);
+const restoreLockIsLive = (): boolean => lockIsLive(RESTORE_LOCK);
 
 /**
- * One restore at a time: the app's Resume and the login auto-restore used to run side by side
- * and each opened its own tab for the same conversation. Returns a release function, or
- * undefined while another live restore holds the lock. A lock from an earlier boot, a dead
- * process or older than 15 minutes is stale.
+ * One restore at a time: the app's Resume and the login restore used to run side by side and
+ * each opened its own tab for the same conversation. Returns a release function, or undefined
+ * while another live restore holds the lock.
+ *
+ * The lock appears atomically and complete: written to a temp file, then hard-linked into place
+ * (link fails with EEXIST if a lock exists). A stale lock is first renamed aside and re-checked,
+ * so two processes breaking it can't delete each other's fresh lock.
  */
 const acquireRestoreLock = (): (() => void) | undefined => {
   mkdirSync(STATE_DIR, { recursive: true });
-  const mine = JSON.stringify({ pid: process.pid, boot: bootTime().toISOString(), at: Date.now() });
-  for (let attempt = 0; attempt < 3; attempt++) {
-    try {
-      writeFileSync(RESTORE_LOCK, mine, { flag: "wx" });
-      return () => {
-        try {
-          if (readFileSync(RESTORE_LOCK, "utf8") === mine) unlinkSync(RESTORE_LOCK);
-        } catch {
-          // already gone
-        }
-      };
-    } catch {
+  const mine = JSON.stringify({ pid: process.pid, boot: bootSeconds(), at: Date.now() } satisfies LockInfo);
+  const temp = `${RESTORE_LOCK}.${process.pid}.tmp`;
+  writeFileSync(temp, mine);
+  try {
+    for (let attempt = 0; attempt < 5; attempt++) {
       try {
-        if (restoreLockIsLive()) return undefined;
-        unlinkSync(RESTORE_LOCK);
-      } catch {
-        // removed or rewritten between our reads: try again
+        linkSync(temp, RESTORE_LOCK);
+        return () => {
+          try {
+            if (readFileSync(RESTORE_LOCK, "utf8") === mine) unlinkSync(RESTORE_LOCK);
+          } catch {
+            // already gone
+          }
+        };
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
       }
+      if (restoreLockIsLive()) return undefined;
+      const aside = `${RESTORE_LOCK}.${process.pid}.stale`;
+      try {
+        renameSync(RESTORE_LOCK, aside);
+      } catch {
+        continue; // someone else moved or replaced it; look again
+      }
+      if (lockIsLive(aside)) {
+        // We moved a lock that became live in between: put it back unless another took its place.
+        try {
+          linkSync(aside, RESTORE_LOCK);
+        } catch {
+          // another restore holds the lock now
+        }
+        unlinkSync(aside);
+        return undefined;
+      }
+      unlinkSync(aside);
+    }
+    return undefined;
+  } finally {
+    try {
+      unlinkSync(temp);
+    } catch {
+      // already gone
     }
   }
-  return undefined;
 };
+
+/**
+ * What restores this boot have already done: checkpoint pane → the block it was resumed in.
+ * Restore skips a pane recorded here while that block still exists, so a pane that was sent
+ * but hasn't started yet, or that has no conversation id (agy --continue, a relaunched
+ * program), is never opened twice. Written only while holding the restore lock.
+ */
+const RESTORE_RECORD = join(STATE_DIR, "restore-record.json");
+
+interface RestoreRecord {
+  boot: number;
+  panes: Record<string, { sessionId: string; blockId: string; at: string }>;
+}
+
+const loadRestoreRecord = (): RestoreRecord => {
+  try {
+    const record = JSON.parse(readFileSync(RESTORE_RECORD, "utf8")) as RestoreRecord;
+    if (isThisBoot(record.boot) && record.panes) return record;
+  } catch {
+    // none yet, or unreadable
+  }
+  return { boot: bootSeconds(), panes: {} };
+};
+
+const saveRestoreRecord = (record: RestoreRecord): void => {
+  const temp = `${RESTORE_RECORD}.${process.pid}.tmp`;
+  writeFileSync(temp, JSON.stringify(record, null, 2));
+  renameSync(temp, RESTORE_RECORD);
+};
+
+const recordKey = (file: string, pane: PaneRecord): string => `${file}#${pane.blockId}`;
 
 /** The checkpoint restore uses by default: newest saved before the last boot, else latest. */
 const defaultRestoreFile = (): string => {
@@ -493,19 +602,39 @@ const SESSION_ID = /session:[0-9a-f-]{36}/;
 
 /** The conversation a resume command opens: `claude --resume <id>` or `codex resume <id>`. */
 const CONVERSATION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * The conversation a command line opens: `claude --resume <id>`, `--resume=<id>`, `-r <id>`,
+ * `codex resume [flags] <id>`. Only a real conversation id (a UUID) counts.
+ */
 const conversationId = (command: string[]): string | undefined => {
-  for (let index = 0; index + 1 < command.length; index++) {
-    if (!["--resume", "-r", "resume"].includes(command[index])) continue;
-    const id = command[index + 1];
-    if (CONVERSATION_ID.test(id)) return id.toLowerCase();
+  for (let index = 0; index < command.length; index++) {
+    const arg = command[index];
+    const inline = arg.match(/^--(?:resume|session-id)=(.+)$/)?.[1];
+    if (inline && CONVERSATION_ID.test(inline)) return inline.toLowerCase();
+    if (!["--resume", "-r", "resume", "--session-id"].includes(arg)) continue;
+    // The id is the next argument that isn't a flag; flags may come first (codex resume --x <id>).
+    for (const next of command.slice(index + 1, index + 5)) {
+      if (CONVERSATION_ID.test(next)) return next.toLowerCase();
+      if (!next.startsWith("-")) break;
+    }
   }
   return undefined;
 };
 
-/**
- * Conversation ids already open in any pane of any Rex session: from each pane's command line,
- * and for Claude also from its session file (a Claude that Rex relaunched may carry no id).
- */
+/** The conversation a running agent has open now. Claude's session file wins over its command
+ * line, which still shows the old id after /clear or an in-app /resume. */
+const openConversation = (pid: number): string | undefined => {
+  try {
+    const session = JSON.parse(readFileSync(join(CLAUDE_SESSIONS_DIR, `${pid}.json`), "utf8")) as { sessionId?: unknown };
+    if (typeof session.sessionId === "string" && CONVERSATION_ID.test(session.sessionId)) return session.sessionId.toLowerCase();
+  } catch {
+    // not a Claude, or no session file
+  }
+  return conversationId(processArgv(pid));
+};
+
+/** Conversation ids already open in any pane of any Rex session. */
 const runningConversations = (sessionIds: string[]): Set<string> => {
   const open = new Set<string>();
   for (const sessionId of sessionIds) {
@@ -513,13 +642,8 @@ const runningConversations = (sessionIds: string[]): Set<string> => {
     for (const { block_id: blockId } of blocks) {
       const foreground = callBlock<RexProcess>(sessionId, blockId, "process")?.foreground;
       if (!foreground || SHELLS.has(foreground.name)) continue;
-      const id = conversationId(processArgv(foreground.pid));
+      const id = openConversation(foreground.pid);
       if (id) open.add(id);
-      if (programName(foreground) === "claude") {
-        const fromFile = claudeResumeFromFile(foreground.pid, ["claude"]);
-        const fileId = fromFile && conversationId(fromFile.command);
-        if (fileId) open.add(fileId);
-      }
     }
   }
   return open;
@@ -579,18 +703,26 @@ interface RestoreResult {
 }
 
 /**
- * Work out, and with apply carry out, the resume command for every saved pane. A conversation
- * already open in any pane is skipped, so a second restore never opens a duplicate tab.
+ * Work out, and with apply carry out, the resume command for every saved pane. Skips a
+ * conversation already open in any pane and a pane an earlier restore this boot already
+ * resumed, so a second restore never opens a duplicate tab. With apply it holds the restore
+ * lock; `onlyOnce` (the login restore) also gives up if this boot was restored meanwhile.
  */
-const restore = (file: string, apply: boolean): RestoreResult => {
+const restore = (file: string, apply: boolean, onlyOnce = false): RestoreResult | undefined => {
   const release = apply ? acquireRestoreLock() : () => {};
   if (!release) throw new Error("Another restore is running (Restore at Login?). Wait for it to finish, then try again.");
   try {
+    if (onlyOnce && restoredThisBoot()) return undefined;
     return restoreUnlocked(file, apply);
   } finally {
     release();
   }
 };
+
+const blockExists = (sessionId: string, blockId: string): boolean =>
+  (rexJson<{ blocks: { block_id: string }[] }>("block", "ls", "-s", sessionId, "--json")?.blocks ?? []).some(
+    (block) => block.block_id === blockId,
+  );
 
 const restoreUnlocked = (file: string, apply: boolean): RestoreResult => {
   const checkpoint = loadCheckpoint(file);
@@ -598,6 +730,7 @@ const restoreUnlocked = (file: string, apply: boolean): RestoreResult => {
   if (!sessions) throw new Error("Could not reach Rex. Open the Rex app, then try again.");
   const liveSessions = new Map(sessions.map((session) => [session.session_id, session.label]));
   const openConversations = runningConversations([...liveSessions.keys()]);
+  const record = loadRestoreRecord();
   const ownBlock = process.env.REX_BLOCK;
   const excludeRules = loadExcludeRules();
   const items: PlanItem[] = [];
@@ -619,6 +752,11 @@ const restoreUnlocked = (file: string, apply: boolean): RestoreResult => {
       items.push({ ...base, action: "skip", detail: "conversation already open in a tab" });
       continue;
     }
+    const earlier = record.panes[recordKey(file, pane)];
+    if (earlier && blockExists(earlier.sessionId, earlier.blockId)) {
+      items.push({ ...base, action: "skip", detail: `already resumed at ${earlier.at.slice(11, 16)} UTC` });
+      continue;
+    }
     const target = resolveTarget(pane, liveSessions, apply);
     if ("skip" in target) {
       items.push({ ...base, action: "skip", detail: target.skip });
@@ -627,6 +765,8 @@ const restoreUnlocked = (file: string, apply: boolean): RestoreResult => {
     if (apply) {
       rex("send", "-s", target.sessionId, "-b", target.blockId, command);
       rex("send-key", "-s", target.sessionId, "-b", target.blockId, "enter");
+      record.panes[recordKey(file, pane)] = { sessionId: target.sessionId, blockId: target.blockId, at: new Date().toISOString() };
+      saveRestoreRecord(record);
     }
     if (id) openConversations.add(id);
     items.push({ ...base, action: "run", detail: target.created || "same pane" });
@@ -665,6 +805,7 @@ const status = () => {
     stateDir: STATE_DIR,
     restoredThisBoot: restoredThisBoot(),
     restoreRunning: restoreLockIsLive(),
+    autoRestoreFinished: autoRestoreFinishedThisBoot(),
   };
 };
 
@@ -682,10 +823,21 @@ const autorestore = (): void => {
   const boot = bootTime();
   const log = (message: string) => console.log(`${new Date().toISOString()} ${message}`);
   if (Date.now() - boot.getTime() > AUTORESTORE_WITHIN_MS) return log("Booted over 30 minutes ago; nothing to do.");
-  if (restoredThisBoot()) return log("Already restored after this boot.");
+  let outcome = "error";
+  try {
+    outcome = autorestoreThisBoot(boot, log);
+  } finally {
+    // Every exit, even a throw, tells the app to stop waiting.
+    mkdirSync(STATE_DIR, { recursive: true });
+    writeFileSync(AUTORESTORE_FINISHED, JSON.stringify({ boot: bootSeconds(), outcome, at: new Date().toISOString() }));
+  }
+};
+
+const autorestoreThisBoot = (boot: Date, log: (message: string) => void): string => {
+  if (restoredThisBoot()) return (log("Already restored after this boot."), "already restored");
   const file = defaultRestoreFile();
   if (!existsSync(file) || Date.parse(loadCheckpoint(file).savedAt) >= boot.getTime()) {
-    return log("No checkpoint from before this boot; nothing to restore.");
+    return (log("No checkpoint from before this boot; nothing to restore."), "nothing to restore");
   }
   try {
     execFileSync("open", ["-g", "-b", REX_BUNDLE_ID], { stdio: "ignore" });
@@ -701,15 +853,17 @@ const autorestore = (): void => {
     answered = Boolean(rex("ls", "--json"));
     if (attempt % 12 === 0) log(`Still waiting for Rex's server (${Math.round((Date.now() - started) / 1000)} s).`);
   }
-  if (!answered) return log("Rex's server never answered; nothing restored. Use Resume in the Rexurrect menu.");
+  if (!answered) return (log("Rex's server never answered; nothing restored. Use Resume in the Rexurrect menu."), "rex never answered");
   log(`Rex answered after ${Math.round((Date.now() - started) / 1000)} s.`);
   // Give Rex a moment to finish restoring its own panes before typing into them.
   sleepMs(REX_WAIT_INTERVAL_MS * 2);
-  // A manual Resume may have run (or be running) meanwhile: wait for it, then skip if it finished.
+  // A manual Resume may be running: wait for it. restore() re-checks the marker under the lock.
   for (let attempt = 0; restoreLockIsLive() && attempt < REX_WAIT_ATTEMPTS; attempt++) sleepMs(REX_WAIT_INTERVAL_MS);
-  if (restoredThisBoot()) return log("Resume already ran from the app; nothing to do.");
   log("Restoring.");
-  printRestore(restore(file, true));
+  const result = restore(file, true, true);
+  if (!result) return (log("Resume already ran from the app; nothing to do."), "already restored");
+  printRestore(result);
+  return "restored";
 };
 
 const main = (): void => {
@@ -721,6 +875,7 @@ const main = (): void => {
   if (command === "show") return show(file);
   if (command === "restore") {
     const result = restore(file ?? defaultRestoreFile(), apply);
+    if (!result) return;
     return json ? console.log(JSON.stringify(result)) : printRestore(result);
   }
   if (command === "autorestore") return autorestore();

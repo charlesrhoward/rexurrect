@@ -12,6 +12,12 @@ bundle_id=io.github.charlesrhoward.rexurrect
 build_dir=$(mktemp -d)
 trap 'rm -rf "$build_dir"' EXIT
 
+# The app runs the CLI in ~/.local/bin; install the one from this checkout so the two match.
+bin_dir="$HOME/.local/bin"
+mkdir -p "$bin_dir"
+cp "$source_dir/../bin/rexurrect.ts" "$source_dir/../bin/rexurrect-run" "$bin_dir/"
+ln -sf "$bin_dir/rexurrect-run" "$bin_dir/rexurrect"
+
 swiftc -parse-as-library -O -swift-version 5 -target arm64-apple-macos14.0 \
   "$source_dir/Rexurrect.swift" -o "$build_dir/Rexurrect"
 
