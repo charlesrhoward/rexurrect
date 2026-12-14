@@ -783,7 +783,15 @@ const idleTabWithLabel = (sessionId: string, label: string, taken: Set<string>):
  * Where a pane's resume command should go now: its old block, an idle tab with its label, or a
  * new tab or session. Any Rex call that fails means "skip", never "the tab is gone" or "idle".
  */
-const resolveTarget = (pane: PaneRecord, liveSessions: Map<string, string>, apply: boolean, taken: Set<string>): Target => {
+const CLOSED_SINCE_BOOT = "closed since the reboot; not reopened (rexurrect restore --apply --reopen-closed brings it back)";
+
+const resolveTarget = (
+  pane: PaneRecord,
+  liveSessions: Map<string, string>,
+  apply: boolean,
+  taken: Set<string>,
+  mayCreate: boolean,
+): Target => {
   const sessionId = liveSessions.has(pane.sessionId)
     ? pane.sessionId
     : [...liveSessions].find(([, label]) => label === pane.sessionLabel)?.[0];
@@ -801,12 +809,14 @@ const resolveTarget = (pane: PaneRecord, liveSessions: Map<string, string>, appl
     const reusable = idleTabWithLabel(sessionId, pane.windowLabel, taken);
     if (rexFailures !== failuresBefore) return { skip: NO_ANSWER };
     if (reusable) return { sessionId, blockId: reusable, created: "idle tab with its label" };
+    if (!mayCreate) return { skip: CLOSED_SINCE_BOOT };
     if (!apply) return { sessionId, blockId: "(new tab)", created: "new tab" };
     const output = rex("window", "new", "-s", sessionId, pane.windowLabel, "-c", pane.cwd, "--focus=false", "--json");
     const blockId = output.match(BLOCK_ID)?.[0];
     return blockId ? { sessionId, blockId, created: "new tab" } : { skip: "could not create a tab" };
   }
 
+  if (!mayCreate) return { skip: CLOSED_SINCE_BOOT };
   if (!apply) return { sessionId: "(new session)", blockId: "(new tab)", created: "new session" };
   const output = rex("new", pane.sessionLabel, "-c", pane.cwd, "--window", pane.windowLabel, "--json");
   const newSessionId = output.match(SESSION_ID)?.[0];
@@ -834,18 +844,52 @@ interface RestoreResult {
   items: PlanItem[];
 }
 
+/** Identity of a pane's conversation across checkpoints: its id, else session/tab/command. */
+const paneKey = (pane: PaneRecord): string | undefined => {
+  if (!pane.resume) return undefined;
+  return conversationId(pane.resume) ?? `${pane.sessionLabel}\u0000${pane.windowLabel}\u0000${pane.resume.join(" ")}`;
+};
+
+/**
+ * Panes that were open at some point since this boot: in any checkpoint saved after the boot
+ * (auto-save runs every 15 minutes), or resumed into a tab by a restore this boot. One of these
+ * that isn't open now was closed on purpose, and Resume leaves it closed.
+ */
+const openSinceBoot = (record: RestoreRecord, checkpoint: Checkpoint): Set<string> => {
+  const seen = new Set<string>();
+  const boot = bootTime().getTime();
+  for (const file of listCheckpoints()) {
+    let saved: Checkpoint;
+    try {
+      saved = loadCheckpoint(file);
+    } catch {
+      continue;
+    }
+    if (Date.parse(saved.savedAt) < boot) break; // newest first: the rest are older
+    for (const pane of saved.panes) {
+      const key = paneKey(pane);
+      if (key) seen.add(key);
+    }
+  }
+  for (const pane of checkpoint.panes) {
+    const key = paneKey(pane);
+    if (key && record.panes[recordKey(checkpoint, pane)]) seen.add(key);
+  }
+  return seen;
+};
+
 /**
  * Work out, and with apply carry out, the resume command for every saved pane. Skips a
  * conversation already open in any pane and a pane an earlier restore this boot already
  * resumed, so a second restore never opens a duplicate tab. With apply it holds the restore
  * lock; `onlyOnce` (the login restore) also gives up if this boot was restored meanwhile.
  */
-const restore = (file: string, apply: boolean, onlyOnce = false): RestoreResult | undefined => {
+const restore = (file: string, apply: boolean, onlyOnce = false, reopenClosed = false): RestoreResult | undefined => {
   const release = apply ? acquireRestoreLock() : () => {};
   if (!release) throw new Error("Another restore is running (Restore at Login?). Wait for it to finish, then try again.");
   try {
     if (onlyOnce && restoredThisBoot()) return undefined;
-    return restoreUnlocked(file, apply);
+    return restoreUnlocked(file, apply, reopenClosed);
   } finally {
     release();
   }
@@ -864,7 +908,7 @@ const earlierTabOpen = (earlier: { sessionId: string; blockId: string }, liveSes
   if (!blocks || rexFailures !== failuresBefore) return true;
   return blocks.some((block) => block.block_id === earlier.blockId);
 };
-const restoreUnlocked = (file: string, apply: boolean): RestoreResult => {
+const restoreUnlocked = (file: string, apply: boolean, reopenClosed: boolean): RestoreResult => {
   const checkpoint = loadCheckpoint(file);
   const listSessions = () => rexJson<{ sessions: { session_id: string; label: string }[] }>("ls", "--json")?.sessions;
   // Without a full answer we can't tell what is already open, so don't guess: retry (listing the
@@ -881,15 +925,13 @@ const restoreUnlocked = (file: string, apply: boolean): RestoreResult => {
   if (liveSessions.size === 0 && !openConversations) throw new Error("Could not reach Rex. Open the Rex app, then try again.");
   if (!openConversations) throw new Error("Rex did not answer while checking open tabs; nothing restored. Try again in a minute.");
   const record = loadRestoreRecord();
+  const openSinceTheBoot = openSinceBoot(record, checkpoint);
   // Tabs this pass or an earlier one this boot sent a command to: never reuse them for another pane.
   // Also every saved pane's own tab: reusing one for another pane would put two commands in it.
   const taken = new Set([...Object.values(record.panes).map((entry) => entry.blockId), ...checkpoint.panes.map((pane) => pane.blockId)]);
   const ownBlock = process.env.REX_BLOCK;
   const excludeRules = loadExcludeRules();
   const items: PlanItem[] = [];
-  // Panes already open when an applied restore ran: recorded as handled, so closing one later
-  // doesn't make the next Resume bring it back.
-  const handled: PaneRecord[] = [];
 
   for (const pane of checkpoint.panes) {
     if (!pane.resume) continue;
@@ -904,29 +946,21 @@ const restoreUnlocked = (file: string, apply: boolean): RestoreResult => {
       continue;
     }
     const id = conversationId(pane.resume);
-    // A pane an earlier restore this boot already handled is never reopened: if its tab is gone,
-    // the user closed it on purpose.
-    const earlier = record.panes[recordKey(checkpoint, pane)];
-    if (earlier) {
-      const open = earlierTabOpen(earlier, liveSessions);
-      items.push({
-        ...base,
-        action: "skip",
-        detail: open
-          ? `already resumed at ${earlier.at.slice(11, 16)} UTC; if it didn't start, run the command in that tab`
-          : `closed since this boot's restore at ${earlier.at.slice(11, 16)} UTC; not reopened`,
-      });
-      continue;
-    }
     if (id && openConversations.has(id)) {
       items.push({ ...base, action: "skip", detail: "conversation already open in a tab" });
-      handled.push(pane);
       continue;
     }
-    const target = resolveTarget(pane, liveSessions, apply, taken);
+    const earlier = record.panes[recordKey(checkpoint, pane)];
+    if (earlier && earlierTabOpen(earlier, liveSessions)) {
+      items.push({ ...base, action: "skip", detail: `already resumed at ${earlier.at.slice(11, 16)} UTC; if it didn't start, run the command in that tab` });
+      continue;
+    }
+    // Its tab was open at some point since the reboot and is gone now: the user closed it.
+    const key = paneKey(pane);
+    const mayCreate = reopenClosed || !key || !openSinceTheBoot.has(key);
+    const target = resolveTarget(pane, liveSessions, apply, taken, mayCreate);
     if ("skip" in target) {
       items.push({ ...base, action: "skip", detail: target.skip });
-      if (target.skip.startsWith("already running")) handled.push(pane);
       continue;
     }
     if (apply) {
@@ -949,11 +983,6 @@ const restoreUnlocked = (file: string, apply: boolean): RestoreResult => {
     }
     if (id) openConversations.add(id);
     items.push({ ...base, action: "run", detail: target.created || "same pane" });
-  }
-  if (apply && handled.length > 0) {
-    const at = new Date().toISOString();
-    for (const pane of handled) record.panes[recordKey(checkpoint, pane)] ??= { sessionId: pane.sessionId, blockId: pane.blockId, at };
-    saveRestoreRecord(record);
   }
   // A manual Resume of the pre-boot checkpoint counts as this boot's restore.
   if (apply && Date.parse(checkpoint.savedAt) < bootTime().getTime()) markRestoredThisBoot();
@@ -1065,7 +1094,7 @@ const main = (): void => {
   if (command === "save") return save();
   if (command === "show") return show(file);
   if (command === "restore") {
-    const result = restore(file ?? defaultRestoreFile(), apply);
+    const result = restore(file ?? defaultRestoreFile(), apply, false, rest.includes("--reopen-closed"));
     if (!result) return;
     return json ? console.log(JSON.stringify(result)) : printRestore(result);
   }
@@ -1074,7 +1103,7 @@ const main = (): void => {
     const result = status();
     return console.log(json ? JSON.stringify(result) : JSON.stringify(result, null, 2));
   }
-  console.log("Usage: rexurrect save | show [FILE] | restore [FILE] [--apply] [--json] | status [--json] | autorestore");
+  console.log("Usage: rexurrect save | show [FILE] | restore [FILE] [--apply] [--reopen-closed] [--json] | status [--json] | autorestore");
   process.exitCode = 1;
 };
 

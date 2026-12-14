@@ -228,6 +228,7 @@ final class CheckpointModel: ObservableObject {
     private var restoreWindow: NSWindow?
 
     var pendingCount: Int { plan?.items.filter { $0.action == "run" }.count ?? 0 }
+    var closedCount: Int { plan?.items.filter { $0.detail.hasPrefix("closed since the reboot") }.count ?? 0 }
 
     private init() {
         Task { await start() }
@@ -449,11 +450,11 @@ final class CheckpointModel: ObservableObject {
         }
     }
 
-    func applyRestore() async {
+    func applyRestore(reopenClosed: Bool = false) async {
         guard let file = plan?.file else { return }
         isBusy = true
         await openRexIfClosed()
-        switch await runCheckpointJSON(RestoreResult.self, ["restore", file, "--apply"]) {
+        switch await runCheckpointJSON(RestoreResult.self, ["restore", file, "--apply"] + (reopenClosed ? ["--reopen-closed"] : [])) {
         case .success(let value):
             let resumed = value.items.filter { $0.action == "run" }.count
             lastMessage = "Resumed \(resumed) pane\(resumed == 1 ? "" : "s")"
@@ -555,6 +556,13 @@ struct RestoreView: View {
             if model.isBusy { ProgressView().controlSize(.small) }
             Button("Refresh") { Task { await model.loadPlan() } }
                 .disabled(model.isBusy)
+            if model.closedCount > 0 {
+                // Tabs closed since the reboot stay closed unless asked for.
+                Button("Reopen \(model.closedCount) Closed Tab\(model.closedCount == 1 ? "" : "s")") {
+                    Task { await model.applyRestore(reopenClosed: true) }
+                }
+                .disabled(model.isBusy)
+            }
             Button(model.pendingCount == 0 ? "Nothing to Resume" : "Resume \(model.pendingCount) Pane\(model.pendingCount == 1 ? "" : "s")") {
                 Task { await model.applyRestore() }
             }
