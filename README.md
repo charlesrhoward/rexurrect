@@ -32,7 +32,7 @@ Nothing was sent. Add --apply to run these.
   - Codex: matches the pane title to its thread in `~/.codex/state_5.sqlite`.
   - Antigravity: `--continue`.
   - Anything else is relaunched with its original command line.
-- **Never interrupts running work, never opens a conversation twice.** A pane that is already busy is skipped, and so is any conversation already open in any tab. Missing tabs and sessions are recreated. Only one restore runs at a time: the app waits while Restore at Login is working, and a manual Resume counts as this boot's restore.
+- **Never interrupts running work, never opens a conversation twice.** A pane that is already busy is skipped, and so is any conversation already open in any tab. Missing tabs and sessions are recreated. Only one restore runs at a time: the app waits while Restore at Login is working, and a manual Resume counts as this boot's restore. A tab you close after this boot's restore stays closed: Resume won't bring it back until the next reboot.
 - **Starts Rex for you.** The menu bar and Dock app opens Rex if it's closed, shows the restore plan, and resumes everything in one click.
 
 ## Install

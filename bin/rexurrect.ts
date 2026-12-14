@@ -887,6 +887,9 @@ const restoreUnlocked = (file: string, apply: boolean): RestoreResult => {
   const ownBlock = process.env.REX_BLOCK;
   const excludeRules = loadExcludeRules();
   const items: PlanItem[] = [];
+  // Panes already open when an applied restore ran: recorded as handled, so closing one later
+  // doesn't make the next Resume bring it back.
+  const handled: PaneRecord[] = [];
 
   for (const pane of checkpoint.panes) {
     if (!pane.resume) continue;
@@ -901,18 +904,29 @@ const restoreUnlocked = (file: string, apply: boolean): RestoreResult => {
       continue;
     }
     const id = conversationId(pane.resume);
-    if (id && openConversations.has(id)) {
-      items.push({ ...base, action: "skip", detail: "conversation already open in a tab" });
+    // A pane an earlier restore this boot already handled is never reopened: if its tab is gone,
+    // the user closed it on purpose.
+    const earlier = record.panes[recordKey(checkpoint, pane)];
+    if (earlier) {
+      const open = earlierTabOpen(earlier, liveSessions);
+      items.push({
+        ...base,
+        action: "skip",
+        detail: open
+          ? `already resumed at ${earlier.at.slice(11, 16)} UTC; if it didn't start, run the command in that tab`
+          : `closed since this boot's restore at ${earlier.at.slice(11, 16)} UTC; not reopened`,
+      });
       continue;
     }
-    const earlier = record.panes[recordKey(checkpoint, pane)];
-    if (earlier && earlierTabOpen(earlier, liveSessions)) {
-      items.push({ ...base, action: "skip", detail: `already resumed at ${earlier.at.slice(11, 16)} UTC; if it didn't start, run the command in that tab` });
+    if (id && openConversations.has(id)) {
+      items.push({ ...base, action: "skip", detail: "conversation already open in a tab" });
+      handled.push(pane);
       continue;
     }
     const target = resolveTarget(pane, liveSessions, apply, taken);
     if ("skip" in target) {
       items.push({ ...base, action: "skip", detail: target.skip });
+      if (target.skip.startsWith("already running")) handled.push(pane);
       continue;
     }
     if (apply) {
@@ -935,6 +949,11 @@ const restoreUnlocked = (file: string, apply: boolean): RestoreResult => {
     }
     if (id) openConversations.add(id);
     items.push({ ...base, action: "run", detail: target.created || "same pane" });
+  }
+  if (apply && handled.length > 0) {
+    const at = new Date().toISOString();
+    for (const pane of handled) record.panes[recordKey(checkpoint, pane)] ??= { sessionId: pane.sessionId, blockId: pane.blockId, at };
+    saveRestoreRecord(record);
   }
   // A manual Resume of the pre-boot checkpoint counts as this boot's restore.
   if (apply && Date.parse(checkpoint.savedAt) < bootTime().getTime()) markRestoredThisBoot();
