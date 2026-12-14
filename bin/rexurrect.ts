@@ -483,13 +483,28 @@ const isAlive = (pid: number): boolean => {
 
 interface LockInfo {
   pid?: number;
+  started?: string;
   boot?: number;
   at?: number;
 }
 
-/** Whether pid is a running rexurrect (not just any process that reused the pid). */
-const isRexurrectProcess = (pid: number): boolean => {
+const sameWhitespace = (text: string): string => text.trim().replace(/\s+/g, " ");
+
+/** A process's start time as ps prints it in the C locale and UTC (the format Claude writes). */
+const processStart = (pid: number): string | undefined => {
+  try {
+    const text = execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", env: { ...process.env, TZ: "UTC", LC_ALL: "C" } });
+    return sameWhitespace(text) || undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+/** Whether pid is still the process that wrote the lock (same start time), not a reused pid. */
+const isSameProcess = (pid: number, started: string | undefined): boolean => {
   if (!isAlive(pid)) return false;
+  if (started) return processStart(pid) === sameWhitespace(started);
+  // Lock from an older version without a start time: accept only a running rexurrect.
   try {
     return execFileSync("ps", ["-o", "args=", "-p", String(pid)], { encoding: "utf8" }).includes("rexurrect");
   } catch {
@@ -497,8 +512,8 @@ const isRexurrectProcess = (pid: number): boolean => {
   }
 };
 
-/** A lock is live when it is from this boot and its holder is still a running rexurrect. No age
- * limit: a slow restore under heavy load can run a long time and must keep its lock. */
+/** A lock is live when it is from this boot and its holder is still the same process (pid and
+ * start time). No age limit: a slow restore under heavy load can run long and must keep it. */
 const lockIsLive = (path: string): boolean => {
   let text: string;
   try {
@@ -508,7 +523,7 @@ const lockIsLive = (path: string): boolean => {
   }
   try {
     const held = JSON.parse(text) as LockInfo;
-    return typeof held.pid === "number" && isThisBoot(held.boot) && isRexurrectProcess(held.pid);
+    return typeof held.pid === "number" && isThisBoot(held.boot) && isSameProcess(held.pid, held.started);
   } catch {
     // Unparseable: only a lock being written right now could be; treat a young one as live.
     try {
@@ -521,22 +536,72 @@ const lockIsLive = (path: string): boolean => {
 
 const restoreLockIsLive = (): boolean => lockIsLive(RESTORE_LOCK);
 
+const RESTORE_LOCK_BREAK = `${RESTORE_LOCK}.break`;
+const BREAK_STALE_MS = 10 * 1000;
+
+const inodeOf = (path: string): number | undefined => {
+  try {
+    return statSync(path).ino;
+  } catch {
+    return undefined;
+  }
+};
+
+/**
+ * Removes the lock if it is stale. Only one process breaks at a time (an exclusive side file),
+ * and only the exact lock it judged (same inode) is removed, so a fresh lock is never deleted.
+ */
+const breakStaleLock = (): void => {
+  try {
+    writeFileSync(RESTORE_LOCK_BREAK, String(process.pid), { flag: "wx" });
+  } catch {
+    // Another process is breaking it; clear its side file only if that one died mid-break.
+    try {
+      if (Date.now() - statSync(RESTORE_LOCK_BREAK).mtimeMs > BREAK_STALE_MS) unlinkSync(RESTORE_LOCK_BREAK);
+    } catch {
+      // gone already
+    }
+    sleepMs(100);
+    return;
+  }
+  try {
+    const judged = inodeOf(RESTORE_LOCK);
+    if (judged === undefined || restoreLockIsLive() || inodeOf(RESTORE_LOCK) !== judged) return;
+    const aside = `${RESTORE_LOCK}.${process.pid}.stale`;
+    renameSync(RESTORE_LOCK, aside);
+    if (inodeOf(aside) !== judged) {
+      // Moved a different lock than the one judged: put it back.
+      try {
+        linkSync(aside, RESTORE_LOCK);
+      } catch {
+        // another restore holds the lock now
+      }
+    }
+    unlinkSync(aside);
+  } catch {
+    // raced with a release; the caller looks again
+  } finally {
+    try {
+      unlinkSync(RESTORE_LOCK_BREAK);
+    } catch {
+      // gone already
+    }
+  }
+};
+
 /**
  * One restore at a time: the app's Resume and the login restore used to run side by side and
  * each opened its own tab for the same conversation. Returns a release function, or undefined
- * while another live restore holds the lock.
- *
- * The lock appears atomically and complete: written to a temp file, then hard-linked into place
- * (link fails with EEXIST if a lock exists). A stale lock is first renamed aside and re-checked,
- * so two processes breaking it can't delete each other's fresh lock.
+ * while another live restore holds the lock. The lock appears atomically and complete (a temp
+ * file, then a hard link that fails with EEXIST while a lock exists).
  */
 const acquireRestoreLock = (): (() => void) | undefined => {
   mkdirSync(STATE_DIR, { recursive: true });
-  const mine = JSON.stringify({ pid: process.pid, boot: bootSeconds(), at: Date.now() } satisfies LockInfo);
+  const mine = JSON.stringify({ pid: process.pid, started: processStart(process.pid), boot: bootSeconds(), at: Date.now() } satisfies LockInfo);
   const temp = `${RESTORE_LOCK}.${process.pid}.tmp`;
   writeFileSync(temp, mine);
   try {
-    for (let attempt = 0; attempt < 5; attempt++) {
+    for (let attempt = 0; attempt < 8; attempt++) {
       try {
         linkSync(temp, RESTORE_LOCK);
         return () => {
@@ -550,23 +615,7 @@ const acquireRestoreLock = (): (() => void) | undefined => {
         if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
       }
       if (restoreLockIsLive()) return undefined;
-      const aside = `${RESTORE_LOCK}.${process.pid}.stale`;
-      try {
-        renameSync(RESTORE_LOCK, aside);
-      } catch {
-        continue; // someone else moved or replaced it; look again
-      }
-      if (lockIsLive(aside)) {
-        // We moved a lock that became live in between: put it back unless another took its place.
-        try {
-          linkSync(aside, RESTORE_LOCK);
-        } catch {
-          // another restore holds the lock now
-        }
-        unlinkSync(aside);
-        return undefined;
-      }
-      unlinkSync(aside);
+      breakStaleLock();
     }
     return undefined;
   } finally {
@@ -660,18 +709,11 @@ const conversationId = (command: string[]): string | undefined => {
 
 /** The conversation a running agent has open now. Claude's session file wins over its command
  * line, which still shows the old id after /clear or an in-app /resume. */
-const sameWhitespace = (text: string): string => text.trim().replace(/\s+/g, " ");
 
 /** A session file left by a crashed Claude whose pid was reused must not count: match start times
  * (Claude writes procStart in UTC, so ask ps in UTC too). */
-const sessionFileIsThisProcess = (pid: number, procStart: unknown): boolean => {
-  if (typeof procStart !== "string") return true;
-  try {
-    return sameWhitespace(execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", env: { ...process.env, TZ: "UTC", LC_ALL: "C" } })) === sameWhitespace(procStart);
-  } catch {
-    return false;
-  }
-};
+const sessionFileIsThisProcess = (pid: number, procStart: unknown): boolean =>
+  typeof procStart !== "string" || processStart(pid) === sameWhitespace(procStart);
 
 const openConversation = (pid: number): string | undefined => {
   try {
@@ -690,8 +732,9 @@ const runningConversations = (sessionIds: string[]): Set<string> | undefined => 
   const failuresBefore = rexFailures;
   const open = new Set<string>();
   for (const sessionId of sessionIds) {
-    const blocks = rexJson<{ blocks: { block_id: string }[] }>("block", "ls", "-s", sessionId, "--json")?.blocks ?? [];
-    for (const { block_id: blockId } of blocks) {
+    const blocks = rexJson<{ blocks: { block_id: string; flavor?: string }[] }>("block", "ls", "-s", sessionId, "--json")?.blocks ?? [];
+    for (const { block_id: blockId, flavor } of blocks) {
+      if (!flavor?.endsWith("terminal.shell")) continue; // same filter as save
       const foreground = callBlock<RexProcess>(sessionId, blockId, "process")?.foreground;
       if (!foreground || SHELLS.has(foreground.name)) continue;
       const id = openConversation(foreground.pid);
@@ -809,7 +852,8 @@ const restore = (file: string, apply: boolean, onlyOnce = false): RestoreResult 
  * take minutes to read the typed command, and typing again would start a second copy (or send
  * the command to the agent as a message). If Rex doesn't answer, assume it is still open.
  */
-const earlierTabOpen = (earlier: { sessionId: string; blockId: string }): boolean => {
+const earlierTabOpen = (earlier: { sessionId: string; blockId: string }, liveSessions: Map<string, string>): boolean => {
+  if (!liveSessions.has(earlier.sessionId)) return false; // its session was closed
   const failuresBefore = rexFailures;
   const blocks = rexJson<{ blocks: { block_id: string }[] }>("block", "ls", "-s", earlier.sessionId, "--json")?.blocks;
   if (!blocks || rexFailures !== failuresBefore) return true;
@@ -817,19 +861,24 @@ const earlierTabOpen = (earlier: { sessionId: string; blockId: string }): boolea
 };
 const restoreUnlocked = (file: string, apply: boolean): RestoreResult => {
   const checkpoint = loadCheckpoint(file);
-  const sessions = rexJson<{ sessions: { session_id: string; label: string }[] }>("ls", "--json")?.sessions;
-  if (!sessions) throw new Error("Could not reach Rex. Open the Rex app, then try again.");
-  const liveSessions = new Map(sessions.map((session) => [session.session_id, session.label]));
-  // Without a full answer we can't tell what is already open, so don't guess: retry, then stop.
-  let openConversations = runningConversations([...liveSessions.keys()]);
-  for (let attempt = 1; !openConversations && attempt < 3; attempt++) {
-    sleepMs(REX_WAIT_INTERVAL_MS);
+  const listSessions = () => rexJson<{ sessions: { session_id: string; label: string }[] }>("ls", "--json")?.sessions;
+  // Without a full answer we can't tell what is already open, so don't guess: retry (listing the
+  // sessions again, in case one closed meanwhile), then stop.
+  let liveSessions = new Map<string, string>();
+  let openConversations: Set<string> | undefined;
+  for (let attempt = 0; !openConversations && attempt < 3; attempt++) {
+    if (attempt > 0) sleepMs(REX_WAIT_INTERVAL_MS);
+    const sessions = listSessions();
+    if (!sessions) continue;
+    liveSessions = new Map(sessions.map((session) => [session.session_id, session.label]));
     openConversations = runningConversations([...liveSessions.keys()]);
   }
+  if (liveSessions.size === 0 && !openConversations) throw new Error("Could not reach Rex. Open the Rex app, then try again.");
   if (!openConversations) throw new Error("Rex did not answer while checking open tabs; nothing restored. Try again in a minute.");
   const record = loadRestoreRecord();
   // Tabs this pass or an earlier one this boot sent a command to: never reuse them for another pane.
-  const taken = new Set(Object.values(record.panes).map((entry) => entry.blockId));
+  // Also every saved pane's own tab: reusing one for another pane would put two commands in it.
+  const taken = new Set([...Object.values(record.panes).map((entry) => entry.blockId), ...checkpoint.panes.map((pane) => pane.blockId)]);
   const ownBlock = process.env.REX_BLOCK;
   const excludeRules = loadExcludeRules();
   const items: PlanItem[] = [];
@@ -852,7 +901,7 @@ const restoreUnlocked = (file: string, apply: boolean): RestoreResult => {
       continue;
     }
     const earlier = record.panes[recordKey(checkpoint, pane)];
-    if (earlier && earlierTabOpen(earlier)) {
+    if (earlier && earlierTabOpen(earlier, liveSessions)) {
       items.push({ ...base, action: "skip", detail: `already resumed at ${earlier.at.slice(11, 16)} UTC; if it didn't start, run the command in that tab` });
       continue;
     }

@@ -75,6 +75,20 @@ enum BackgroundAgent {
 
     static func isEnabled(_ label: String) -> Bool { service(label).status == .enabled }
 
+    /// Whether launchd is running the job right now.
+    static func isRunning(_ label: String) -> Bool {
+        let launchctl = Process()
+        let pipe = Pipe()
+        launchctl.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        launchctl.arguments = ["print", "gui/\(getuid())/\(label)"]
+        launchctl.standardOutput = pipe
+        launchctl.standardError = FileHandle.nullDevice
+        guard (try? launchctl.run()) != nil else { return false }
+        let output = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        launchctl.waitUntilExit()
+        return output.contains("state = running")
+    }
+
     /// Whether launchd has the job loaded. SMAppService can report .enabled for an agent that
     /// launchd never loaded (right after a loose copy with the same label was removed).
     static func isLoaded(_ label: String) -> Bool {
@@ -257,6 +271,11 @@ final class CheckpointModel: ObservableObject {
                 guard let self, self.waitingForAutoRestore else { return }
                 await self.refreshStatus()
                 guard self.waitingForAutoRestore, self.status?.autoRestoreStarted != true, self.status?.restoreRunning != true else { return }
+                // Under heavy load launchd may start the job late: keep waiting while it runs.
+                if BackgroundAgent.isRunning(autoRestoreLabel) {
+                    self.scheduleAutoRestoreStartCheck()
+                    return
+                }
                 await self.finishWaitingForAutoRestore()
             }
         }
