@@ -27,6 +27,8 @@
  * Where each resume command comes from:
  *   rex          Rex's own resume record (Claude, Kimi). Rex may relaunch these
  *                itself after a restart; restore skips a pane already running it.
+ *   claude-file  No Rex record (Claude started before Rex's hook was installed): the
+ *                conversation id from Claude's own ~/.claude/sessions/<pid>.json.
  *   codex-title  Codex pane title matched to a thread name in ~/.codex/state_5.sqlite.
  *   codex-guess  No title match; newest interactive Codex thread in the pane's folder.
  *   continue     Antigravity: continues its most recent conversation.
@@ -38,7 +40,7 @@ import { homedir, uptime } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-type ResumeSource = "rex" | "codex-title" | "codex-guess" | "continue" | "relaunch" | "shell";
+type ResumeSource = "rex" | "claude-file" | "codex-title" | "codex-guess" | "continue" | "relaunch" | "shell";
 
 interface PaneRecord {
   sessionId: string;
@@ -78,6 +80,7 @@ const REX_WAIT_INTERVAL_MS = 5000;
 const REX_BUNDLE_ID = "com.superlogical.rex";
 const LATEST = join(STATE_DIR, "latest.json");
 const CODEX_DB = join(homedir(), ".codex/state_5.sqlite");
+const CLAUDE_SESSIONS_DIR = join(homedir(), ".claude/sessions");
 const SHELLS = new Set(["zsh", "bash", "sh", "fish", "login", "-zsh", "-bash"]);
 const SPINNER_PREFIX = /^[^\p{L}\p{N}]+/u;
 
@@ -140,12 +143,61 @@ const withoutClaudePrompt = (command: string[]): { command: string[]; dropped: b
     const arg = args[index];
     if (arg.startsWith("-")) {
       kept.push(arg);
-      if (CLAUDE_VALUE_FLAGS.has(arg) && index + 1 < args.length) kept.push(args[++index]);
+      // A bare `--resume` (the picker) takes no value: never swallow the next flag.
+      if (CLAUDE_VALUE_FLAGS.has(arg) && index + 1 < args.length && !args[index + 1].startsWith("-")) kept.push(args[++index]);
       continue;
     }
     dropped = true;
   }
   return { command: kept, dropped };
+};
+
+const CLAUDE_RESUME_FLAGS = new Set(["--resume", "-r", "--session-id"]);
+/** Replaced by the one --resume we add; --fork-session would start a new conversation on every restore. */
+const CLAUDE_DROPPED_FLAGS = new Set(["--continue", "-c", "--fork-session"]);
+
+/** Claude's flags without any way of picking a conversation (--resume [id], --resume=id, --continue). */
+const claudeFlagsWithoutResume = (args: string[]): string[] => {
+  const flags: string[] = [];
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index];
+    if (CLAUDE_RESUME_FLAGS.has(arg.split("=")[0])) {
+      if (!arg.includes("=") && index + 1 < args.length && !args[index + 1].startsWith("-")) index++;
+      continue;
+    }
+    if (!CLAUDE_DROPPED_FLAGS.has(arg)) flags.push(arg);
+  }
+  return flags;
+};
+
+/**
+ * The program and its flags up to the initial prompt. `ps` splits the prompt into
+ * words, so a "-" or "--word" inside it would otherwise come back as a flag.
+ */
+const claudeFlagsBeforePrompt = ([program, ...args]: string[]): string[] => {
+  const kept = [program];
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index];
+    if (!arg.startsWith("-") || arg === "-") break;
+    kept.push(arg);
+    if (CLAUDE_VALUE_FLAGS.has(arg) && index + 1 < args.length && !args[index + 1].startsWith("-")) kept.push(args[++index]);
+  }
+  return kept;
+};
+
+/** Resume command for a running Claude, from the session file it keeps for its own pid. */
+const claudeResumeFromFile = (pid: number, argv: string[]): { command: string[]; cwd?: string } | undefined => {
+  try {
+    const session = JSON.parse(readFileSync(join(CLAUDE_SESSIONS_DIR, `${pid}.json`), "utf8")) as { sessionId?: unknown; cwd?: unknown };
+    if (typeof session.sessionId !== "string" || !/^[0-9a-f-]{36}$/.test(session.sessionId)) return undefined;
+    const command = claudeFlagsBeforePrompt(argv.length > 0 ? argv : ["claude"]);
+    return {
+      command: [command[0], "--resume", session.sessionId, ...claudeFlagsWithoutResume(command.slice(1))],
+      cwd: typeof session.cwd === "string" ? session.cwd : undefined,
+    };
+  } catch {
+    return undefined;
+  }
 };
 
 /** "⠦ Fix the flaky login test | my-app" -> "Fix the flaky login test" */
@@ -224,6 +276,10 @@ const describePane = (
   }
 
   const argv = processArgv(foreground.pid);
+  if (program === "claude") {
+    const found = claudeResumeFromFile(foreground.pid, argv);
+    if (found) return { ...pane, cwd: found.cwd ?? cwd, resume: found.command, source: "claude-file", note: "no Rex record; id from Claude's session file" };
+  }
   if (program === "codex") {
     const thread = findCodexThread(codexDb, title, cwd);
     if (thread) {

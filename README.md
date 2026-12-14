@@ -28,6 +28,7 @@ Nothing was sent. Add --apply to run these.
 - **Restores the right checkpoint.** It restores the last checkpoint saved *before* the reboot, so an auto-save of your empty shells after boot can't overwrite it.
 - **Resumes each conversation, not just the program.**
   - Claude and Kimi: Rex's own resume record, minus the original prompt, so the agent isn't sent it twice.
+    A Claude started before Rex's hook was installed has no record; its conversation id comes from Claude's own session file instead.
   - Codex: matches the pane title to its thread in `~/.codex/state_5.sqlite`.
   - Antigravity: `--continue`.
   - Anything else is relaunched with its original command line.
