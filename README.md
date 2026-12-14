@@ -44,8 +44,11 @@ git clone https://github.com/charlesrhoward/rexurrect.git
 cd rexurrect
 ./install.sh          # CLI + Rexurrect.app (opens it; auto-save and Open at Login turn on)
 ./install.sh --cli    # CLI + auto-save, no app
-./install.sh --cli --auto-restore   # unattended Mac: resume the panes by itself at login after a power cut
+./install.sh --auto-restore         # also resume the panes by itself at login after a reboot
+./install.sh --cli --auto-restore   # the same without the app
 ```
+
+With the app, both schedules live inside Rexurrect.app, so System Settings → General → Login Items & Extensions shows one **Rexurrect** switch under Allow in Background. Turn auto-save and Restore at Login on or off from the app's menu. Opening the new app moves the loose `rexurrect-run` agents from an older install into it.
 
 ### A Mac nobody sits at
 

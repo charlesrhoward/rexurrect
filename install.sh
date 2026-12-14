@@ -1,6 +1,7 @@
 #!/bin/zsh
 # Installs rexurrect.
-#   ./install.sh                  CLI + Rexurrect.app (the app turns on auto-save and Open at Login)
+#   ./install.sh                  CLI + Rexurrect.app (the app turns on auto-save and Open at Login;
+#                                 System Settings shows its schedules as one "Rexurrect" switch)
 #   ./install.sh --cli            CLI + auto-save every 15 minutes, no app (no Swift toolchain needed)
 #   ./install.sh --auto-restore   also resume the panes by itself at login after a reboot,
 #                                 for a Mac nobody sits at (a Mac mini that loses power)
@@ -55,12 +56,12 @@ PLIST
   echo "Loaded LaunchAgent $label"
 }
 
-if (( ! want_app )); then
-  install_agent autosave save "<key>StartInterval</key><integer>900</integer><key>RunAtLoad</key><false/><key>LowPriorityIO</key><true/>"
-fi
-if (( want_auto_restore )); then
-  install_agent autorestore autorestore "<key>RunAtLoad</key><true/>"
-fi
 if (( want_app )); then
+  # The app registers its own copies of both agents (one "Rexurrect" switch in System
+  # Settings) and moves any loose ones from an older install into itself.
+  if (( want_auto_restore )); then defaults write io.github.charlesrhoward.rexurrect wantsAutoRestore -bool true; fi
   "$repo/app/build.sh"
+else
+  install_agent autosave save "<key>StartInterval</key><integer>900</integer><key>RunAtLoad</key><false/><key>LowPriorityIO</key><true/>"
+  if (( want_auto_restore )); then install_agent autorestore autorestore "<key>RunAtLoad</key><true/>"; fi
 fi

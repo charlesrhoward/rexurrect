@@ -41,6 +41,38 @@ for menu_icon in "$icons_dir"/MenuBarIcon.{pdf,svg,png}(N); do
   cp "$menu_icon" "$app/Contents/Resources/"
 done
 
+# The app's LaunchAgents, registered by the app with SMAppService, so System Settings lists
+# them under "Rexurrect" instead of as loose "rexurrect-run" items. They call the CLI in
+# ~/.local/bin, so updating rexurrect.ts there needs no rebuild.
+mkdir -p "$app/Contents/Library/LaunchAgents"
+cat > "$app/Contents/Resources/rexurrect-agent" <<'AGENT'
+#!/bin/zsh
+exec "$HOME/.local/bin/rexurrect-run" "$@"
+AGENT
+chmod +x "$app/Contents/Resources/rexurrect-agent"
+state_dir="$HOME/.local/state/rexurrect"
+write_agent() {
+  local name=$1 command=$2 schedule=$3
+  cat > "$app/Contents/Library/LaunchAgents/$bundle_id.$name.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$bundle_id.$name</string>
+  <key>BundleProgram</key><string>Contents/Resources/rexurrect-agent</string>
+  <key>ProgramArguments</key><array><string>rexurrect-agent</string><string>$command</string></array>
+  <key>AssociatedBundleIdentifiers</key><array><string>$bundle_id</string></array>
+  $schedule
+  <key>ProcessType</key><string>Background</string>
+  <key>StandardOutPath</key><string>$state_dir/$name.log</string>
+  <key>StandardErrorPath</key><string>$state_dir/$name.log</string>
+</dict>
+</plist>
+PLIST
+}
+write_agent autosave save "<key>StartInterval</key><integer>900</integer><key>RunAtLoad</key><false/><key>LowPriorityIO</key><true/>"
+write_agent autorestore autorestore "<key>RunAtLoad</key><true/>"
+
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

@@ -1,6 +1,8 @@
 // Rexurrect: a menu bar and Dock app around ~/.local/bin/rexurrect.
 // Saves which agent conversation runs in each Rex pane, schedules a save every
-// 15 minutes with a LaunchAgent, and resumes the panes after a reboot.
+// 15 minutes, and resumes the panes after a reboot. Both schedules are LaunchAgents
+// inside this app (Contents/Library/LaunchAgents), registered with SMAppService, so
+// System Settings shows them as one "Rexurrect" switch under Allow in Background.
 // Clicking the Dock icon opens the restore window. Opening this app also opens Rex
 // when it is closed, so a restore never fails because Rex was not running.
 // Build: app/build.sh (icons go in ./icons/)
@@ -12,9 +14,9 @@ import SwiftUI
 private let home = FileManager.default.homeDirectoryForCurrentUser.path
 private let runnerPath = home + "/.local/bin/rexurrect-run"
 private let stateDir = home + "/.local/state/rexurrect"
-private let agentLabel = "io.github.charlesrhoward.rexurrect.autosave"
-private let agentPlistPath = home + "/Library/LaunchAgents/\(agentLabel).plist"
-private let autoSaveSeconds = 900
+private let autoSaveLabel = "io.github.charlesrhoward.rexurrect.autosave"
+private let autoRestoreLabel = "io.github.charlesrhoward.rexurrect.autorestore"
+private let autoRestoreKey = "wantsAutoRestore"
 private let autoOpenWithinSecondsOfBoot: TimeInterval = 30 * 60
 private let fallbackMenuBarSymbol = "arrow.triangle.2.circlepath"
 private let menuBarIconSize = NSSize(width: 18, height: 18)
@@ -35,6 +37,33 @@ private let customMenuBarIcon: NSImage? = {
     }
     return nil
 }()
+
+// MARK: - Background agents
+
+/// The app's LaunchAgents (Contents/Library/LaunchAgents/<label>.plist, written by build.sh).
+enum BackgroundAgent {
+    static func service(_ label: String) -> SMAppService { SMAppService.agent(plistName: "\(label).plist") }
+
+    static func isEnabled(_ label: String) -> Bool { service(label).status == .enabled }
+
+    /// Remembered so a rebuild, which can drop the registration, puts it back.
+    static func wanted(_ label: String) -> Bool { UserDefaults.standard.bool(forKey: "wants.\(label)") }
+    static func setWanted(_ label: String, _ wanted: Bool) { UserDefaults.standard.set(wanted, forKey: "wants.\(label)") }
+
+    /// Unloads and deletes a loose ~/Library/LaunchAgents plist from an older install.
+    /// Returns true when one was there, so the caller can register the app's own copy instead.
+    static func removeLegacy(_ label: String) -> Bool {
+        let path = home + "/Library/LaunchAgents/\(label).plist"
+        guard FileManager.default.fileExists(atPath: path) else { return false }
+        let launchctl = Process()
+        launchctl.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        launchctl.arguments = ["bootout", "gui/\(getuid())/\(label)"]
+        try? launchctl.run()
+        launchctl.waitUntilExit()
+        try? FileManager.default.removeItem(atPath: path)
+        return true
+    }
+}
 
 // MARK: - CLI output
 
@@ -127,7 +156,8 @@ final class CheckpointModel: ObservableObject {
     @Published var planError: String?
     @Published var lastMessage: String?
     @Published var isBusy = false
-    @Published var autoSaveEnabled = FileManager.default.fileExists(atPath: agentPlistPath)
+    @Published var autoSaveEnabled = BackgroundAgent.isEnabled(autoSaveLabel)
+    @Published var autoRestoreEnabled = BackgroundAgent.isEnabled(autoRestoreLabel)
     @Published var openAtLogin = SMAppService.mainApp.status == .enabled
 
     private var directoryWatcher: DispatchSourceFileSystemObject?
@@ -141,6 +171,7 @@ final class CheckpointModel: ObservableObject {
 
     private func start() async {
         firstLaunchSetup()
+        adoptLegacyAgents()
         keepLoginItemRegistered()
         watchStateDirectory()
         await openRexIfClosed()
@@ -161,11 +192,30 @@ final class CheckpointModel: ObservableObject {
         setOpenAtLogin(true)
     }
 
-    /// A rebuild re-signs the app, which can drop its login item; register it again if wanted.
+    /// Older installs wrote loose plists to ~/Library/LaunchAgents, which System Settings lists
+    /// as anonymous "rexurrect-run" items. Move each one that is on into this app.
+    /// `install.sh --auto-restore` asks for auto-restore through the wantsAutoRestore default.
+    private func adoptLegacyAgents() {
+        // Right after the loose copy goes, status can still read .enabled from its old record,
+        // so register by what the user asked for, not by status.
+        if BackgroundAgent.removeLegacy(autoSaveLabel) { setAutoSave(true) }
+        let legacyRestore = BackgroundAgent.removeLegacy(autoRestoreLabel)
+        if legacyRestore || (UserDefaults.standard.bool(forKey: autoRestoreKey) && !BackgroundAgent.wanted(autoRestoreLabel)) {
+            setAutoRestore(true)
+        }
+    }
+
+    /// A rebuild re-signs the app, which can drop its login item and agents; register them again if wanted.
     private func keepLoginItemRegistered() {
-        guard UserDefaults.standard.bool(forKey: openAtLoginKey), SMAppService.mainApp.status != .enabled else { return }
-        try? SMAppService.mainApp.register()
-        openAtLogin = SMAppService.mainApp.status == .enabled
+        if UserDefaults.standard.bool(forKey: openAtLoginKey), SMAppService.mainApp.status != .enabled {
+            try? SMAppService.mainApp.register()
+            openAtLogin = SMAppService.mainApp.status == .enabled
+        }
+        for label in [autoSaveLabel, autoRestoreLabel] where BackgroundAgent.wanted(label) && !BackgroundAgent.isEnabled(label) {
+            try? BackgroundAgent.service(label).register()
+        }
+        autoSaveEnabled = BackgroundAgent.isEnabled(autoSaveLabel)
+        autoRestoreEnabled = BackgroundAgent.isEnabled(autoRestoreLabel)
     }
 
     /// After a reboot, offer the restore when a checkpoint from before the boot exists.
@@ -261,29 +311,24 @@ final class CheckpointModel: ObservableObject {
     }
 
     func setAutoSave(_ enabled: Bool) {
-        let domain = "gui/\(getuid())"
-        if enabled {
-            let plist: [String: Any] = [
-                "Label": agentLabel,
-                "ProgramArguments": [runnerPath, "save"],
-                "StartInterval": autoSaveSeconds,
-                "RunAtLoad": false,
-                "ProcessType": "Background",
-                "LowPriorityIO": true,
-                "StandardOutPath": stateDir + "/autosave.log",
-                "StandardErrorPath": stateDir + "/autosave.log",
-            ]
-            try? FileManager.default.createDirectory(atPath: stateDir, withIntermediateDirectories: true)
-            (plist as NSDictionary).write(toFile: agentPlistPath, atomically: true)
-            Task {
-                _ = await runProcess("/bin/launchctl", ["bootout", "\(domain)/\(agentLabel)"])
-                _ = await runProcess("/bin/launchctl", ["bootstrap", domain, agentPlistPath])
-            }
-        } else {
-            Task { _ = await runProcess("/bin/launchctl", ["bootout", "\(domain)/\(agentLabel)"]) }
-            try? FileManager.default.removeItem(atPath: agentPlistPath)
+        autoSaveEnabled = setAgent(autoSaveLabel, enabled, name: "Auto-save")
+    }
+
+    func setAutoRestore(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: autoRestoreKey)
+        autoRestoreEnabled = setAgent(autoRestoreLabel, enabled, name: "Restore at Login")
+    }
+
+    private func setAgent(_ label: String, _ enabled: Bool, name: String) -> Bool {
+        BackgroundAgent.setWanted(label, enabled)
+        do {
+            try FileManager.default.createDirectory(atPath: stateDir, withIntermediateDirectories: true)
+            let service = BackgroundAgent.service(label)
+            if enabled { try service.register() } else { try service.unregister() }
+        } catch {
+            lastMessage = "\(name): \(error.localizedDescription)"
         }
-        autoSaveEnabled = enabled
+        return BackgroundAgent.isEnabled(label)
     }
 
     func setOpenAtLogin(_ enabled: Bool) {
@@ -412,6 +457,7 @@ struct MenuContent: View {
             .keyboardShortcut("o")
         Divider()
         Toggle("Auto-save Every 15 Minutes", isOn: Binding(get: { model.autoSaveEnabled }, set: { model.setAutoSave($0) }))
+        Toggle("Restore at Login", isOn: Binding(get: { model.autoRestoreEnabled }, set: { model.setAutoRestore($0) }))
         Toggle("Open at Login", isOn: Binding(get: { model.openAtLogin }, set: { model.setOpenAtLogin($0) }))
         Button("Show Checkpoints in Finder") { NSWorkspace.shared.open(URL(fileURLWithPath: stateDir)) }
         Divider()
