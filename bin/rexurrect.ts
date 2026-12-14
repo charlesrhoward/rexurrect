@@ -93,11 +93,19 @@ const KEEP_AT_LEAST = 50;
  * Run a rex subcommand and return stdout ("" on failure). Never starts a Rex
  * server: a scheduled save must not launch one when Rex isn't running.
  */
+/**
+ * Calls to Rex that failed or timed out since the counter was last read. rex() answers "" on
+ * failure, which callers would otherwise read as "no tabs" or "nothing running"; save and
+ * restore check this counter so an unanswered call never becomes an empty answer.
+ */
+let rexFailures = 0;
+
 const rex = (...args: string[]): string => {
   try {
     // A stalled Rex server must not hang a save or the login restore.
     return execFileSync("rex", ["--autostart=false", ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: REX_CALL_TIMEOUT_MS });
   } catch {
+    rexFailures++;
     return "";
   }
 };
@@ -325,6 +333,7 @@ const isExcluded = (rules: ExcludeRules, sessionLabel: string, blockId: string):
   rules.blockSuffixes.some((suffix) => blockId.endsWith(suffix));
 
 const save = (): void => {
+  rexFailures = 0;
   const sessions = rexJson<{ sessions: { session_id: string; label: string }[] }>("ls", "--json")?.sessions;
   if (!sessions) throw new Error("Could not list Rex sessions. Is the Rex server running?");
 
@@ -353,6 +362,9 @@ const save = (): void => {
     }
   }
   codexDb?.close();
+  if (rexFailures > 0) {
+    throw new Error(`Rex did not answer ${rexFailures} call(s); nothing saved, the last checkpoint stands.`);
+  }
   if (panes.length === 0) throw new Error("Rex has no panes open; nothing saved.");
 
   mkdirSync(STATE_DIR, { recursive: true });
@@ -447,8 +459,17 @@ const autoRestoreFinishedThisBoot = (): boolean => {
   }
 };
 
+/** Written first thing by the login restore, so the app can tell it is really running. */
+const AUTORESTORE_STARTED = join(STATE_DIR, "autorestore-started.json");
+const autoRestoreStartedThisBoot = (): boolean => {
+  try {
+    return isThisBoot((JSON.parse(readFileSync(AUTORESTORE_STARTED, "utf8")) as { boot?: number }).boot);
+  } catch {
+    return false;
+  }
+};
+
 const RESTORE_LOCK = join(STATE_DIR, "restore.lock");
-const RESTORE_LOCK_STALE_MS = 25 * 60 * 1000;
 const RESTORE_LOCK_UNREADABLE_GRACE_MS = 30 * 1000;
 
 const isAlive = (pid: number): boolean => {
@@ -466,7 +487,18 @@ interface LockInfo {
   at?: number;
 }
 
-/** A lock is live when its process is alive, it is from this boot, and it is under 25 minutes old. */
+/** Whether pid is a running rexurrect (not just any process that reused the pid). */
+const isRexurrectProcess = (pid: number): boolean => {
+  if (!isAlive(pid)) return false;
+  try {
+    return execFileSync("ps", ["-o", "args=", "-p", String(pid)], { encoding: "utf8" }).includes("rexurrect");
+  } catch {
+    return false;
+  }
+};
+
+/** A lock is live when it is from this boot and its holder is still a running rexurrect. No age
+ * limit: a slow restore under heavy load can run a long time and must keep its lock. */
 const lockIsLive = (path: string): boolean => {
   let text: string;
   try {
@@ -476,7 +508,7 @@ const lockIsLive = (path: string): boolean => {
   }
   try {
     const held = JSON.parse(text) as LockInfo;
-    return typeof held.pid === "number" && isAlive(held.pid) && isThisBoot(held.boot) && Date.now() - (held.at ?? 0) < RESTORE_LOCK_STALE_MS;
+    return typeof held.pid === "number" && isThisBoot(held.boot) && isRexurrectProcess(held.pid);
   } catch {
     // Unparseable: only a lock being written right now could be; treat a young one as live.
     try {
@@ -574,9 +606,6 @@ const saveRestoreRecord = (record: RestoreRecord): void => writeFileAtomic(RESTO
 /** Keyed by the checkpoint's save time, so latest.json and its dated copy share entries. */
 const recordKey = (checkpoint: Checkpoint, pane: PaneRecord): string => `${checkpoint.savedAt}#${pane.blockId}`;
 
-/** How long a resume that was sent counts as "starting" even while its tab still shows a shell. */
-const RESUME_START_GRACE_MS = 3 * 60 * 1000;
-
 /** The checkpoint restore uses by default: newest saved before the last boot, else latest. */
 const defaultRestoreFile = (): string => {
   const boot = bootTime().getTime();
@@ -638,7 +667,7 @@ const sameWhitespace = (text: string): string => text.trim().replace(/\s+/g, " "
 const sessionFileIsThisProcess = (pid: number, procStart: unknown): boolean => {
   if (typeof procStart !== "string") return true;
   try {
-    return sameWhitespace(execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", env: { ...process.env, TZ: "UTC" } })) === sameWhitespace(procStart);
+    return sameWhitespace(execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", env: { ...process.env, TZ: "UTC", LC_ALL: "C" } })) === sameWhitespace(procStart);
   } catch {
     return false;
   }
@@ -656,8 +685,9 @@ const openConversation = (pid: number): string | undefined => {
   return conversationId(processArgv(pid));
 };
 
-/** Conversation ids already open in any pane of any Rex session. */
-const runningConversations = (sessionIds: string[]): Set<string> => {
+/** Conversation ids already open in any pane of any Rex session; undefined if Rex didn't answer every call. */
+const runningConversations = (sessionIds: string[]): Set<string> | undefined => {
+  const failuresBefore = rexFailures;
   const open = new Set<string>();
   for (const sessionId of sessionIds) {
     const blocks = rexJson<{ blocks: { block_id: string }[] }>("block", "ls", "-s", sessionId, "--json")?.blocks ?? [];
@@ -668,29 +698,61 @@ const runningConversations = (sessionIds: string[]): Set<string> => {
       if (id) open.add(id);
     }
   }
-  return open;
+  return rexFailures === failuresBefore ? open : undefined;
 };
 
-/** Where a pane's resume command should go now: its old block, or a new one. */
-const resolveTarget = (
-  pane: PaneRecord,
-  liveSessions: Map<string, string>,
-  apply: boolean,
-): { sessionId: string; blockId: string; created: string } | { skip: string } => {
+type Target = { sessionId: string; blockId: string; created: string } | { skip: string };
+
+const NO_ANSWER = "Rex did not answer; not resumed (try Resume again)";
+
+/** The pane's foreground program: a name, "shell" when idle, or undefined when Rex didn't answer. */
+const foregroundOf = (sessionId: string, blockId: string): string | undefined => {
+  const failuresBefore = rexFailures;
+  const foreground = callBlock<RexProcess>(sessionId, blockId, "process")?.foreground;
+  if (rexFailures !== failuresBefore) return undefined;
+  return !foreground || SHELLS.has(foreground.name) ? "shell" : programName(foreground);
+};
+
+/**
+ * An idle tab in the session with the pane's window label that nothing else is using: after a
+ * reboot Rex can bring a tab back under a new block id, and reusing it beats leaving it empty.
+ */
+const idleTabWithLabel = (sessionId: string, label: string, taken: Set<string>): string | undefined => {
+  if (!label) return undefined;
+  const windows = rexJson<{ windows: { label?: string; layers?: { blocks?: { block_id: string; flavor?: string }[] }[] }[] }>(
+    "window", "ls", "-s", sessionId, "--json",
+  )?.windows ?? [];
+  for (const window of windows) {
+    if (window.label !== label) continue;
+    const blocks = (window.layers ?? []).flatMap((layer) => layer.blocks ?? []);
+    if (blocks.length !== 1 || !blocks[0].flavor?.endsWith("terminal.shell") || taken.has(blocks[0].block_id)) continue;
+    if (foregroundOf(sessionId, blocks[0].block_id) === "shell") return blocks[0].block_id;
+  }
+  return undefined;
+};
+
+/**
+ * Where a pane's resume command should go now: its old block, an idle tab with its label, or a
+ * new tab or session. Any Rex call that fails means "skip", never "the tab is gone" or "idle".
+ */
+const resolveTarget = (pane: PaneRecord, liveSessions: Map<string, string>, apply: boolean, taken: Set<string>): Target => {
   const sessionId = liveSessions.has(pane.sessionId)
     ? pane.sessionId
     : [...liveSessions].find(([, label]) => label === pane.sessionLabel)?.[0];
 
   if (sessionId) {
-    const blocks = rexJson<{ blocks: { block_id: string }[] }>("block", "ls", "-s", sessionId, "--json")?.blocks ?? [];
+    const failuresBefore = rexFailures;
+    const blocks = rexJson<{ blocks: { block_id: string }[] }>("block", "ls", "-s", sessionId, "--json")?.blocks;
+    if (!blocks || rexFailures !== failuresBefore) return { skip: NO_ANSWER };
     if (blocks.some((block) => block.block_id === pane.blockId)) {
-      const foreground = callBlock<RexProcess>(sessionId, pane.blockId, "process")?.foreground;
-      if (foreground && !SHELLS.has(foreground.name)) {
-        const running = programName(foreground);
-        return { skip: running === pane.program ? `already running ${pane.program}` : `busy running ${running}` };
-      }
+      const running = foregroundOf(sessionId, pane.blockId);
+      if (running === undefined) return { skip: NO_ANSWER };
+      if (running !== "shell") return { skip: running === pane.program ? `already running ${pane.program}` : `busy running ${running}` };
       return { sessionId, blockId: pane.blockId, created: "" };
     }
+    const reusable = idleTabWithLabel(sessionId, pane.windowLabel, taken);
+    if (rexFailures !== failuresBefore) return { skip: NO_ANSWER };
+    if (reusable) return { sessionId, blockId: reusable, created: "idle tab with its label" };
     if (!apply) return { sessionId, blockId: "(new tab)", created: "new tab" };
     const output = rex("window", "new", "-s", sessionId, pane.windowLabel, "-c", pane.cwd, "--focus=false", "--json");
     const blockId = output.match(BLOCK_ID)?.[0];
@@ -742,25 +804,32 @@ const restore = (file: string, apply: boolean, onlyOnce = false): RestoreResult 
 };
 
 /**
- * Whether an earlier resume this boot still stands: its tab exists and is running something,
- * or it was sent under 3 minutes ago and may still be starting. A tab back at its shell after
- * that (the agent failed or quit) can be resumed again.
+ * Whether the tab an earlier restore this boot resumed a pane into is still open. A tab that is
+ * open is never resumed into again, and no new tab is made for its pane: under load its shell can
+ * take minutes to read the typed command, and typing again would start a second copy (or send
+ * the command to the agent as a message). If Rex doesn't answer, assume it is still open.
  */
-const earlierResumeStands = (earlier: { sessionId: string; blockId: string; at: string }): boolean => {
-  const blocks = rexJson<{ blocks: { block_id: string }[] }>("block", "ls", "-s", earlier.sessionId, "--json")?.blocks ?? [];
-  if (!blocks.some((block) => block.block_id === earlier.blockId)) return false;
-  if (Date.now() - Date.parse(earlier.at) < RESUME_START_GRACE_MS) return true;
-  const foreground = callBlock<RexProcess>(earlier.sessionId, earlier.blockId, "process")?.foreground;
-  return Boolean(foreground && !SHELLS.has(foreground.name));
+const earlierTabOpen = (earlier: { sessionId: string; blockId: string }): boolean => {
+  const failuresBefore = rexFailures;
+  const blocks = rexJson<{ blocks: { block_id: string }[] }>("block", "ls", "-s", earlier.sessionId, "--json")?.blocks;
+  if (!blocks || rexFailures !== failuresBefore) return true;
+  return blocks.some((block) => block.block_id === earlier.blockId);
 };
-
 const restoreUnlocked = (file: string, apply: boolean): RestoreResult => {
   const checkpoint = loadCheckpoint(file);
   const sessions = rexJson<{ sessions: { session_id: string; label: string }[] }>("ls", "--json")?.sessions;
   if (!sessions) throw new Error("Could not reach Rex. Open the Rex app, then try again.");
   const liveSessions = new Map(sessions.map((session) => [session.session_id, session.label]));
-  const openConversations = runningConversations([...liveSessions.keys()]);
+  // Without a full answer we can't tell what is already open, so don't guess: retry, then stop.
+  let openConversations = runningConversations([...liveSessions.keys()]);
+  for (let attempt = 1; !openConversations && attempt < 3; attempt++) {
+    sleepMs(REX_WAIT_INTERVAL_MS);
+    openConversations = runningConversations([...liveSessions.keys()]);
+  }
+  if (!openConversations) throw new Error("Rex did not answer while checking open tabs; nothing restored. Try again in a minute.");
   const record = loadRestoreRecord();
+  // Tabs this pass or an earlier one this boot sent a command to: never reuse them for another pane.
+  const taken = new Set(Object.values(record.panes).map((entry) => entry.blockId));
   const ownBlock = process.env.REX_BLOCK;
   const excludeRules = loadExcludeRules();
   const items: PlanItem[] = [];
@@ -783,20 +852,32 @@ const restoreUnlocked = (file: string, apply: boolean): RestoreResult => {
       continue;
     }
     const earlier = record.panes[recordKey(checkpoint, pane)];
-    if (earlier && earlierResumeStands(earlier)) {
-      items.push({ ...base, action: "skip", detail: `already resumed at ${earlier.at.slice(11, 16)} UTC` });
+    if (earlier && earlierTabOpen(earlier)) {
+      items.push({ ...base, action: "skip", detail: `already resumed at ${earlier.at.slice(11, 16)} UTC; if it didn't start, run the command in that tab` });
       continue;
     }
-    const target = resolveTarget(pane, liveSessions, apply);
+    const target = resolveTarget(pane, liveSessions, apply, taken);
     if ("skip" in target) {
       items.push({ ...base, action: "skip", detail: target.skip });
       continue;
     }
     if (apply) {
+      // Rex may have relaunched an agent in this pane since we looked: check right before typing.
+      const running = target.created === "new tab" || target.created === "new session" ? "shell" : foregroundOf(target.sessionId, target.blockId);
+      if (running !== "shell") {
+        items.push({ ...base, action: "skip", detail: running === undefined ? NO_ANSWER : `busy running ${running}` });
+        continue;
+      }
+      const failuresBefore = rexFailures;
       rex("send", "-s", target.sessionId, "-b", target.blockId, command);
-      rex("send-key", "-s", target.sessionId, "-b", target.blockId, "enter");
+      if (rexFailures === failuresBefore) rex("send-key", "-s", target.sessionId, "-b", target.blockId, "enter");
+      if (rexFailures !== failuresBefore) {
+        items.push({ ...base, action: "skip", detail: "Rex did not accept the command; not resumed (try Resume again)" });
+        continue;
+      }
       record.panes[recordKey(checkpoint, pane)] = { sessionId: target.sessionId, blockId: target.blockId, at: new Date().toISOString() };
       saveRestoreRecord(record);
+      taken.add(target.blockId);
     }
     if (id) openConversations.add(id);
     items.push({ ...base, action: "run", detail: target.created || "same pane" });
@@ -835,6 +916,7 @@ const status = () => {
     stateDir: STATE_DIR,
     restoredThisBoot: restoredThisBoot(),
     restoreRunning: restoreLockIsLive(),
+    autoRestoreStarted: autoRestoreStartedThisBoot(),
     autoRestoreFinished: autoRestoreFinishedThisBoot(),
   };
 };
@@ -853,6 +935,8 @@ const autorestore = (): void => {
   const boot = bootTime();
   const log = (message: string) => console.log(`${new Date().toISOString()} ${message}`);
   if (Date.now() - boot.getTime() > AUTORESTORE_WITHIN_MS) return log("Booted over 30 minutes ago; nothing to do.");
+  mkdirSync(STATE_DIR, { recursive: true });
+  writeFileAtomic(AUTORESTORE_STARTED, JSON.stringify({ boot: bootSeconds(), at: new Date().toISOString() }));
   let outcome = "error";
   try {
     outcome = autorestoreThisBoot(boot, log);
@@ -889,7 +973,10 @@ const autorestoreThisBoot = (boot: Date, log: (message: string) => void): string
   // Give Rex a moment to finish restoring its own panes before typing into them.
   sleepMs(REX_WAIT_INTERVAL_MS * 2);
   // A manual Resume may be running: wait for it. restore() re-checks the marker under the lock.
-  for (let attempt = 0; restoreLockIsLive() && attempt < REX_WAIT_ATTEMPTS; attempt++) sleepMs(REX_WAIT_INTERVAL_MS);
+  for (let attempt = 0; restoreLockIsLive() && attempt < REX_WAIT_ATTEMPTS; attempt++) {
+    if (attempt % 12 === 0) log("Waiting for a Resume from the app to finish…");
+    sleepMs(REX_WAIT_INTERVAL_MS);
+  }
   log("Restoring.");
   const result = restore(file, true, true);
   if (!result) return (log("Resume already ran from the app; nothing to do."), "already restored");

@@ -20,6 +20,7 @@ private let autoRestoreLabel = "io.github.charlesrhoward.rexurrect.autorestore"
 private let autoRestoreKey = "wantsAutoRestore"
 private let autoOpenWithinSecondsOfBoot: TimeInterval = 30 * 60
 private let autoRestoreGiveUpSeconds: TimeInterval = 12 * 60
+private let autoRestoreStartGraceSeconds: TimeInterval = 2 * 60
 private let fallbackMenuBarSymbol = "arrow.triangle.2.circlepath"
 private let menuBarIconSize = NSSize(width: 18, height: 18)
 private let openAtLoginKey = "wantsOpenAtLogin"
@@ -117,6 +118,7 @@ struct CheckpointStatus: Decodable {
     // Absent from older CLIs.
     let restoredThisBoot: Bool?
     let restoreRunning: Bool?
+    let autoRestoreStarted: Bool?
     let autoRestoreFinished: Bool?
 }
 
@@ -231,6 +233,7 @@ final class CheckpointModel: ObservableObject {
             waitingForAutoRestore = true
             lastMessage = "Restore at Login is bringing your panes back…"
             scheduleAutoRestoreFallback(after: autoRestoreGiveUpSeconds)
+            scheduleAutoRestoreStartCheck()
             // The login restore may have finished between the first status read and now.
             await refreshStatus()
             return
@@ -239,9 +242,24 @@ final class CheckpointModel: ObservableObject {
     }
 
     /// The login restore has finished (restored, gave up, or found nothing) and no restore runs.
+    /// An older CLI reports none of this: then don't wait at all.
     private var autoRestoreSettled: Bool {
         guard let status else { return false }
+        guard status.restoredThisBoot != nil, status.autoRestoreFinished != nil else { return true }
         return status.restoreRunning != true && (status.restoredThisBoot == true || status.autoRestoreFinished == true)
+    }
+
+    /// The login agent can be registered yet never run: if it hasn't started within 2 minutes of
+    /// launch, stop waiting for it.
+    private func scheduleAutoRestoreStartCheck() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + autoRestoreStartGraceSeconds) { [weak self] in
+            Task { @MainActor in
+                guard let self, self.waitingForAutoRestore else { return }
+                await self.refreshStatus()
+                guard self.waitingForAutoRestore, self.status?.autoRestoreStarted != true, self.status?.restoreRunning != true else { return }
+                await self.finishWaitingForAutoRestore()
+            }
+        }
     }
 
     /// If the login restore never reports back, offer Resume anyway; never while a restore runs.
