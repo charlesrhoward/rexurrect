@@ -368,7 +368,11 @@ const save = (): void => {
   if (panes.length === 0) throw new Error("Rex has no panes open; nothing saved.");
 
   mkdirSync(STATE_DIR, { recursive: true });
-  if (existsSync(LATEST) && sameLayout(loadCheckpoint(LATEST).panes, panes)) {
+  rememberOpenSinceBoot(panes.map(seenKey).filter((key): key is string => Boolean(key)));
+  // After a reboot, write the first checkpoint even if the layout matches the pre-boot one, so
+  // there is always a record of what was open since the boot.
+  const latest = existsSync(LATEST) ? loadCheckpoint(LATEST) : undefined;
+  if (latest && Date.parse(latest.savedAt) >= bootTime().getTime() && sameLayout(latest.panes, panes)) {
     console.log(`Unchanged since ${loadCheckpoint(LATEST).savedAt}; nothing saved.`);
     return;
   }
@@ -834,6 +838,8 @@ interface PlanItem {
   command: string;
   action: "run" | "skip";
   detail: string;
+  /** "closed": skipped because the user closed its tab since the reboot. */
+  reason?: "closed";
   note?: string;
 }
 
@@ -847,27 +853,63 @@ interface RestoreResult {
 /** Identity of a pane's conversation across checkpoints: its id, else session/tab/command. */
 const paneKey = (pane: PaneRecord): string | undefined => {
   if (!pane.resume) return undefined;
-  return conversationId(pane.resume) ?? `${pane.sessionLabel}\u0000${pane.windowLabel}\u0000${pane.resume.join(" ")}`;
+  return conversationId(pane.resume) ?? labelKey(pane);
+};
+const labelKey = (pane: PaneRecord): string => `${pane.sessionLabel}\u0000${pane.windowLabel}\u0000${(pane.resume ?? []).join(" ")}`;
+
+/** Key for "was open since the boot". A guessed Codex id (newest thread in the folder) may belong
+ * to another pane, so those count by session/tab/command only. */
+const seenKey = (pane: PaneRecord): string | undefined => {
+  if (!pane.resume) return undefined;
+  return pane.source === "codex-guess" ? labelKey(pane) : paneKey(pane);
+};
+
+/** Per-boot list of what has been seen open: written by every save and every restore (dry runs
+ * too), so it is complete from the first look after login, before any checkpoint is written. */
+const SEEN_FILE = join(STATE_DIR, "open-since-boot.json");
+
+const loadSeen = (): Set<string> => {
+  try {
+    const seen = JSON.parse(readFileSync(SEEN_FILE, "utf8")) as { boot?: number; keys?: string[] };
+    if (isThisBoot(seen.boot) && Array.isArray(seen.keys)) return new Set(seen.keys);
+  } catch {
+    // none yet this boot
+  }
+  return new Set();
+};
+
+const rememberOpenSinceBoot = (keys: Iterable<string>): void => {
+  const seen = loadSeen();
+  const before = seen.size;
+  for (const key of keys) seen.add(key);
+  if (seen.size === before && existsSync(SEEN_FILE)) return;
+  try {
+    mkdirSync(STATE_DIR, { recursive: true });
+    writeFileAtomic(SEEN_FILE, JSON.stringify({ boot: bootSeconds(), keys: [...seen] }));
+  } catch {
+    // best effort: checkpoints after the boot cover the same ground
+  }
 };
 
 /**
- * Panes that were open at some point since this boot: in any checkpoint saved after the boot
- * (auto-save runs every 15 minutes), or resumed into a tab by a restore this boot. One of these
- * that isn't open now was closed on purpose, and Resume leaves it closed.
+ * Pane keys open at some point since this boot: the per-boot seen list, checkpoints saved after
+ * the boot, and panes a restore this boot resumed into a tab. One of these whose tab is gone now
+ * was closed on purpose, and Resume leaves it closed.
  */
-const openSinceBoot = (record: RestoreRecord, checkpoint: Checkpoint): Set<string> => {
-  const seen = new Set<string>();
+const openSinceBoot = (record: RestoreRecord, checkpoint: Checkpoint, file: string): Set<string> => {
+  const seen = loadSeen();
   const boot = bootTime().getTime();
-  for (const file of listCheckpoints()) {
-    let saved: Checkpoint;
+  for (const saved of listCheckpoints()) {
+    if (saved === file) continue;
+    let loaded: Checkpoint;
     try {
-      saved = loadCheckpoint(file);
+      loaded = loadCheckpoint(saved);
     } catch {
       continue;
     }
-    if (Date.parse(saved.savedAt) < boot) break; // newest first: the rest are older
-    for (const pane of saved.panes) {
-      const key = paneKey(pane);
+    if (Date.parse(loaded.savedAt) < boot) break; // newest first: the rest are older
+    for (const pane of loaded.panes) {
+      const key = seenKey(pane);
       if (key) seen.add(key);
     }
   }
@@ -925,7 +967,12 @@ const restoreUnlocked = (file: string, apply: boolean, reopenClosed: boolean): R
   if (liveSessions.size === 0 && !openConversations) throw new Error("Could not reach Rex. Open the Rex app, then try again.");
   if (!openConversations) throw new Error("Rex did not answer while checking open tabs; nothing restored. Try again in a minute.");
   const record = loadRestoreRecord();
-  const openSinceTheBoot = openSinceBoot(record, checkpoint);
+  // Record what is open right now (dry runs too, e.g. the app's plan at login).
+  rememberOpenSinceBoot(openConversations);
+  // Only a checkpoint from before the boot can have tabs "closed since the reboot". Restoring a
+  // later one (Rex lost its sessions without a reboot) recreates every missing tab.
+  const fromBeforeBoot = Date.parse(checkpoint.savedAt) < bootTime().getTime();
+  const openSinceTheBoot = fromBeforeBoot ? openSinceBoot(record, checkpoint, file) : new Set<string>();
   // Tabs this pass or an earlier one this boot sent a command to: never reuse them for another pane.
   // Also every saved pane's own tab: reusing one for another pane would put two commands in it.
   const taken = new Set([...Object.values(record.panes).map((entry) => entry.blockId), ...checkpoint.panes.map((pane) => pane.blockId)]);
@@ -960,7 +1007,7 @@ const restoreUnlocked = (file: string, apply: boolean, reopenClosed: boolean): R
     const mayCreate = reopenClosed || !key || !openSinceTheBoot.has(key);
     const target = resolveTarget(pane, liveSessions, apply, taken, mayCreate);
     if ("skip" in target) {
-      items.push({ ...base, action: "skip", detail: target.skip });
+      items.push({ ...base, action: "skip", detail: target.skip, ...(target.skip === CLOSED_SINCE_BOOT ? { reason: "closed" as const } : {}) });
       continue;
     }
     if (apply) {

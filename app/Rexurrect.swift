@@ -145,6 +145,7 @@ struct PlanItem: Decodable, Identifiable {
     let command: String
     let action: String
     let detail: String
+    let reason: String?
     let note: String?
 }
 
@@ -228,7 +229,7 @@ final class CheckpointModel: ObservableObject {
     private var restoreWindow: NSWindow?
 
     var pendingCount: Int { plan?.items.filter { $0.action == "run" }.count ?? 0 }
-    var closedCount: Int { plan?.items.filter { $0.detail.hasPrefix("closed since the reboot") }.count ?? 0 }
+    var closedCount: Int { plan?.items.filter { $0.reason == "closed" }.count ?? 0 }
 
     private init() {
         Task { await start() }
@@ -558,7 +559,10 @@ struct RestoreView: View {
                 .disabled(model.isBusy)
             if model.closedCount > 0 {
                 // Tabs closed since the reboot stay closed unless asked for.
-                Button("Reopen \(model.closedCount) Closed Tab\(model.closedCount == 1 ? "" : "s")") {
+                // Runs a full restore that also recreates the closed ones, so say so.
+                Button(model.pendingCount == 0
+                    ? "Reopen \(model.closedCount) Closed Tab\(model.closedCount == 1 ? "" : "s")"
+                    : "Resume All, Including \(model.closedCount) Closed") {
                     Task { await model.applyRestore(reopenClosed: true) }
                 }
                 .disabled(model.isBusy)
