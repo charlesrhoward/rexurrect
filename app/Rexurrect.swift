@@ -75,8 +75,8 @@ enum BackgroundAgent {
 
     static func isEnabled(_ label: String) -> Bool { service(label).status == .enabled }
 
-    /// Whether launchd is running the job right now.
-    static func isRunning(_ label: String) -> Bool {
+    /// Whether launchd is running the job right now, or hasn't run it yet this session ("runs = 0").
+    static func isRunningOrPending(_ label: String) -> Bool {
         let launchctl = Process()
         let pipe = Pipe()
         launchctl.executableURL = URL(fileURLWithPath: "/bin/launchctl")
@@ -86,7 +86,7 @@ enum BackgroundAgent {
         guard (try? launchctl.run()) != nil else { return false }
         let output = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
         launchctl.waitUntilExit()
-        return output.contains("state = running")
+        return output.contains("state = running") || output.range(of: #"runs = 0\b"#, options: .regularExpression) != nil
     }
 
     /// Whether launchd has the job loaded. SMAppService can report .enabled for an agent that
@@ -271,8 +271,10 @@ final class CheckpointModel: ObservableObject {
                 guard let self, self.waitingForAutoRestore else { return }
                 await self.refreshStatus()
                 guard self.waitingForAutoRestore, self.status?.autoRestoreStarted != true, self.status?.restoreRunning != true else { return }
-                // Under heavy load launchd may start the job late: keep waiting while it runs.
-                if BackgroundAgent.isRunning(autoRestoreLabel) {
+                // Under heavy load launchd may start the job late: keep waiting while it runs or hasn't run yet.
+                let label = autoRestoreLabel
+                let pending = await Task.detached { BackgroundAgent.isRunningOrPending(label) }.value
+                if pending {
                     self.scheduleAutoRestoreStartCheck()
                     return
                 }

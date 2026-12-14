@@ -503,12 +503,16 @@ const processStart = (pid: number): string | undefined => {
 /** Whether pid is still the process that wrote the lock (same start time), not a reused pid. */
 const isSameProcess = (pid: number, started: string | undefined): boolean => {
   if (!isAlive(pid)) return false;
-  if (started) return processStart(pid) === sameWhitespace(started);
+  // If ps itself fails (process limit under load), the pid is alive: keep the lock rather than break it.
+  if (started) {
+    const now = processStart(pid);
+    return now === undefined || now === sameWhitespace(started);
+  }
   // Lock from an older version without a start time: accept only a running rexurrect.
   try {
     return execFileSync("ps", ["-o", "args=", "-p", String(pid)], { encoding: "utf8" }).includes("rexurrect");
   } catch {
-    return false;
+    return true;
   }
 };
 
@@ -537,7 +541,8 @@ const lockIsLive = (path: string): boolean => {
 const restoreLockIsLive = (): boolean => lockIsLive(RESTORE_LOCK);
 
 const RESTORE_LOCK_BREAK = `${RESTORE_LOCK}.break`;
-const BREAK_STALE_MS = 10 * 1000;
+// Breaking spawns sysctl and ps, which take seconds under heavy load; only a long-dead breaker's file is cleared.
+const BREAK_STALE_MS = 60 * 1000;
 
 const inodeOf = (path: string): number | undefined => {
   try {
@@ -582,7 +587,7 @@ const breakStaleLock = (): void => {
     // raced with a release; the caller looks again
   } finally {
     try {
-      unlinkSync(RESTORE_LOCK_BREAK);
+      if (readFileSync(RESTORE_LOCK_BREAK, "utf8") === String(process.pid)) unlinkSync(RESTORE_LOCK_BREAK);
     } catch {
       // gone already
     }
