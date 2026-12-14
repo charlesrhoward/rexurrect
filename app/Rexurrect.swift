@@ -8,6 +8,7 @@
 // Build: app/build.sh (icons go in ./icons/)
 
 import AppKit
+import OSLog
 import ServiceManagement
 import SwiftUI
 
@@ -42,9 +43,48 @@ private let customMenuBarIcon: NSImage? = {
 
 /// The app's LaunchAgents (Contents/Library/LaunchAgents/<label>.plist, written by build.sh).
 enum BackgroundAgent {
+    static let log = Logger(subsystem: "io.github.charlesrhoward.rexurrect", category: "agents")
+
     static func service(_ label: String) -> SMAppService { SMAppService.agent(plistName: "\(label).plist") }
 
+    static func describe(_ status: SMAppService.Status) -> String {
+        switch status {
+        case .enabled: "enabled"
+        case .notRegistered: "notRegistered"
+        case .requiresApproval: "requiresApproval"
+        case .notFound: "notFound"
+        @unknown default: "unknown(\(status.rawValue))"
+        }
+    }
+
+    /// Registers (or unregisters) and logs the outcome; returns the error text, if any.
+    @discardableResult
+    static func set(_ label: String, _ enabled: Bool) -> String? {
+        let service = service(label)
+        do {
+            if enabled { try service.register() } else { try service.unregister() }
+            log.notice("\(enabled ? "register" : "unregister", privacy: .public) \(label, privacy: .public): \(describe(service.status), privacy: .public)")
+            return nil
+        } catch {
+            log.error("\(enabled ? "register" : "unregister", privacy: .public) \(label, privacy: .public) failed: \(error.localizedDescription, privacy: .public); status \(describe(service.status), privacy: .public)")
+            return error.localizedDescription
+        }
+    }
+
     static func isEnabled(_ label: String) -> Bool { service(label).status == .enabled }
+
+    /// Whether launchd has the job loaded. SMAppService can report .enabled for an agent that
+    /// launchd never loaded (right after a loose copy with the same label was removed).
+    static func isLoaded(_ label: String) -> Bool {
+        let launchctl = Process()
+        launchctl.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        launchctl.arguments = ["print", "gui/\(getuid())/\(label)"]
+        launchctl.standardOutput = FileHandle.nullDevice
+        launchctl.standardError = FileHandle.nullDevice
+        guard (try? launchctl.run()) != nil else { return false }
+        launchctl.waitUntilExit()
+        return launchctl.terminationStatus == 0
+    }
 
     /// Remembered so a rebuild, which can drop the registration, puts it back.
     static func wanted(_ label: String) -> Bool { UserDefaults.standard.bool(forKey: "wants.\(label)") }
@@ -211,15 +251,20 @@ final class CheckpointModel: ObservableObject {
             try? SMAppService.mainApp.register()
             openAtLogin = SMAppService.mainApp.status == .enabled
         }
-        // A new build has a new ad-hoc signature, and launchd then fails to spawn the agents
-        // registered by the old one (EX_CONFIG) while status still reads .enabled. Re-register
-        // once per build.
+        // Status alone can't be trusted: a new build (new ad-hoc signature) leaves launchd unable
+        // to spawn the old registration (EX_CONFIG), and a register right after a loose copy was
+        // removed can read .enabled without loading. Re-register on a new build or when launchd
+        // doesn't have the job.
         let build = Bundle.main.object(forInfoDictionaryKey: "RexurrectBuild") as? String ?? ""
         let newBuild = UserDefaults.standard.string(forKey: "registeredBuild") != build
         for label in [autoSaveLabel, autoRestoreLabel] where BackgroundAgent.wanted(label) {
-            let service = BackgroundAgent.service(label)
-            if newBuild { try? service.unregister() }
-            if newBuild || service.status != .enabled { try? service.register() }
+            guard newBuild || !BackgroundAgent.isLoaded(label) else { continue }
+            BackgroundAgent.set(label, false)
+            BackgroundAgent.set(label, true)
+            if !BackgroundAgent.isLoaded(label) {
+                BackgroundAgent.log.error("\(label, privacy: .public) still not loaded after registering")
+                lastMessage = "Background saving is off: open Login Items and allow Rexurrect"
+            }
         }
         UserDefaults.standard.set(build, forKey: "registeredBuild")
         autoSaveEnabled = BackgroundAgent.isEnabled(autoSaveLabel)
@@ -329,13 +374,8 @@ final class CheckpointModel: ObservableObject {
 
     private func setAgent(_ label: String, _ enabled: Bool, name: String) -> Bool {
         BackgroundAgent.setWanted(label, enabled)
-        do {
-            try FileManager.default.createDirectory(atPath: stateDir, withIntermediateDirectories: true)
-            let service = BackgroundAgent.service(label)
-            if enabled { try service.register() } else { try service.unregister() }
-        } catch {
-            lastMessage = "\(name): \(error.localizedDescription)"
-        }
+        try? FileManager.default.createDirectory(atPath: stateDir, withIntermediateDirectories: true)
+        if let error = BackgroundAgent.set(label, enabled) { lastMessage = "\(name): \(error)" }
         return BackgroundAgent.isEnabled(label)
     }
 
