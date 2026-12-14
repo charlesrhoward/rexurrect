@@ -211,9 +211,17 @@ final class CheckpointModel: ObservableObject {
             try? SMAppService.mainApp.register()
             openAtLogin = SMAppService.mainApp.status == .enabled
         }
-        for label in [autoSaveLabel, autoRestoreLabel] where BackgroundAgent.wanted(label) && !BackgroundAgent.isEnabled(label) {
-            try? BackgroundAgent.service(label).register()
+        // A new build has a new ad-hoc signature, and launchd then fails to spawn the agents
+        // registered by the old one (EX_CONFIG) while status still reads .enabled. Re-register
+        // once per build.
+        let build = Bundle.main.object(forInfoDictionaryKey: "RexurrectBuild") as? String ?? ""
+        let newBuild = UserDefaults.standard.string(forKey: "registeredBuild") != build
+        for label in [autoSaveLabel, autoRestoreLabel] where BackgroundAgent.wanted(label) {
+            let service = BackgroundAgent.service(label)
+            if newBuild { try? service.unregister() }
+            if newBuild || service.status != .enabled { try? service.register() }
         }
+        UserDefaults.standard.set(build, forKey: "registeredBuild")
         autoSaveEnabled = BackgroundAgent.isEnabled(autoSaveLabel)
         autoRestoreEnabled = BackgroundAgent.isEnabled(autoRestoreLabel)
     }
@@ -461,6 +469,10 @@ struct MenuContent: View {
         Toggle("Open at Login", isOn: Binding(get: { model.openAtLogin }, set: { model.setOpenAtLogin($0) }))
         Button("Show Checkpoints in Finder") { NSWorkspace.shared.open(URL(fileURLWithPath: stateDir)) }
         Divider()
+        // The schedules are launchd agents, not this process: quitting leaves them running.
+        if model.autoSaveEnabled || model.autoRestoreEnabled {
+            Text("Saving and restore keep running after you quit")
+        }
         Button("Quit Rexurrect") { NSApp.terminate(nil) }
             .keyboardShortcut("q")
     }
