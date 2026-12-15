@@ -868,10 +868,10 @@ const seenKey = (pane: PaneRecord): string | undefined => {
  * too), so it is complete from the first look after login, before any checkpoint is written. */
 const SEEN_FILE = join(STATE_DIR, "open-since-boot.json");
 
-const loadSeen = (): Set<string> => {
+const loadSeen = (boot = bootSeconds()): Set<string> => {
   try {
     const seen = JSON.parse(readFileSync(SEEN_FILE, "utf8")) as { boot?: number; keys?: string[] };
-    if (isThisBoot(seen.boot) && Array.isArray(seen.keys)) return new Set(seen.keys);
+    if (typeof seen.boot === "number" && Math.abs(seen.boot - boot) <= BOOT_TOLERANCE_S && Array.isArray(seen.keys)) return new Set(seen.keys);
   } catch {
     // none yet this boot
   }
@@ -879,35 +879,62 @@ const loadSeen = (): Set<string> => {
 };
 
 const SEEN_LOCK = `${SEEN_FILE}.lock`;
+const SEEN_LOCK_STALE_MS = 10_000;
 
-/** Adds keys to the per-boot list. Saves and dry runs don't take the restore lock, so the
- * read-merge-write runs under its own short exclusive lock and no writer drops another's keys. */
+/** Clears a seen-list lock older than 10 s, removing only the exact file judged stale (same inode). */
+const clearStaleSeenLock = (): void => {
+  try {
+    const judged = statSync(SEEN_LOCK);
+    if (Date.now() - judged.mtimeMs <= SEEN_LOCK_STALE_MS) return;
+    const aside = `${SEEN_LOCK}.${process.pid}.stale`;
+    renameSync(SEEN_LOCK, aside);
+    if (statSync(aside).ino !== judged.ino) {
+      // Moved a fresh lock another writer took in between: put it back.
+      try {
+        linkSync(aside, SEEN_LOCK);
+      } catch {
+        // a third writer holds it now
+      }
+    }
+    unlinkSync(aside);
+  } catch {
+    // gone or replaced meanwhile; the caller looks again
+  }
+};
+
+/**
+ * Adds keys to the per-boot list. Saves and dry runs don't take the restore lock, so the
+ * read-merge-write runs under its own short exclusive lock and no writer drops another's keys.
+ * Nothing in the locked section spawns a process, and waiters allow 10 s, so a busy machine
+ * doesn't make writers give up. Best effort: never blocks a save or restore.
+ */
 const rememberOpenSinceBoot = (keys: Iterable<string>): void => {
   const adding = [...keys];
+  const boot = bootSeconds(); // spawns sysctl: do it before taking the lock
+  const token = `${process.pid}:${Date.now()}:${Math.random()}`;
   try {
     mkdirSync(STATE_DIR, { recursive: true });
-    for (let attempt = 0; attempt < 50; attempt++) {
+    // A bit longer than the stale limit, so a waiter can take over a lock left by a dead writer.
+    for (let attempt = 0; attempt < 240; attempt++) {
       try {
-        writeFileSync(SEEN_LOCK, String(process.pid), { flag: "wx" });
+        writeFileSync(SEEN_LOCK, token, { flag: "wx" });
       } catch {
-        // Held: wait briefly, and clear it only if its writer died long ago.
-        try {
-          if (Date.now() - statSync(SEEN_LOCK).mtimeMs > 10_000) unlinkSync(SEEN_LOCK);
-        } catch {
-          // gone already
-        }
+        clearStaleSeenLock();
         sleepMs(50);
         continue;
       }
       try {
-        const seen = loadSeen();
+        const seen = loadSeen(boot);
         const before = seen.size;
         for (const key of adding) seen.add(key);
-        if (seen.size !== before || !existsSync(SEEN_FILE)) {
-          writeFileAtomic(SEEN_FILE, JSON.stringify({ boot: bootSeconds(), keys: [...seen] }));
-        }
+        if (seen.size !== before || !existsSync(SEEN_FILE)) writeFileAtomic(SEEN_FILE, JSON.stringify({ boot, keys: [...seen] }));
       } finally {
-        unlinkSync(SEEN_LOCK);
+        // Only our own lock: if we were slow and it was cleared, another writer may hold it now.
+        try {
+          if (readFileSync(SEEN_LOCK, "utf8") === token) unlinkSync(SEEN_LOCK);
+        } catch {
+          // already gone
+        }
       }
       return;
     }
