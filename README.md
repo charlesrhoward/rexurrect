@@ -29,7 +29,7 @@ Nothing was sent. Add --apply to run these.
 - **Resumes each conversation, not just the program.**
   - Claude and Kimi: Rex's own resume record, minus the original prompt, so the agent isn't sent it twice.
     A Claude started before Rex's hook was installed has no record; its conversation id comes from Claude's own session file instead.
-  - Codex: matches the pane title to its thread in `~/.codex/state_5.sqlite`.
+  - Codex uses the pane title and working directory to look up the current thread in `~/.codex/state_5.sqlite`. A unique live match takes priority over the ID used to launch Codex. Restore pauses a possible duplicate if it can't identify the open thread. It keeps single-word model, profile, sandbox and approval options. It omits prompts, attachments, arbitrary config overrides and remote connection details.
   - Antigravity: `--continue`.
   - Anything else is relaunched with its original command line.
 - **Never interrupts running work, never opens a conversation twice.** A pane that is already busy is skipped, and so is any conversation already open in any tab. Missing tabs and sessions are recreated. Only one restore runs at a time: the app waits while Restore at Login is working, and a manual Resume counts as this boot's restore. A tab you close after the reboot stays closed: Resume only recreates tabs that haven't been open since the boot (`rexurrect restore --apply --reopen-closed` brings closed ones back).
@@ -64,7 +64,7 @@ rs-*
 309977d5f370
 ```
 
-Excluded panes are never saved and never typed into.
+Excluded panes are never saved and never typed into. Exclusions apply to the original pane and the current destination, including a replacement tab with the same name.
 
 ## Use
 
@@ -80,6 +80,18 @@ Excluded panes are never saved and never typed into.
 After a reboot, click **Rexurrect** in the Dock and press **Resume**.
 
 Checkpoints are kept in `~/.local/state/rexurrect/`. Anything older than 14 days is pruned, but the newest 50 are always kept.
+
+## Recovery and retries
+
+Restore only sends commands to a confirmed shell. If Rex cannot confirm a command or answer a safety check, the CLI exits with an error and leaves the boot eligible for another restore. Check the affected tab before retrying. Use **Refresh** and **Resume** in the app, or repeat the CLI command. A retry skips commands already sent to tabs that are still open.
+
+Automatic selection skips damaged snapshots and prefers the newest readable checkpoint from before boot. A good `latest.json` can repair its damaged dated copy. Each save replaces both files atomically, one file at a time. Naming a specific damaged file returns an error.
+
+## Development
+
+Run `node --test tests/recovery.test.mjs` with Node 22.18 or later. These tests use temporary home directories and a simulated Rex server.
+
+The menu bar uses a 36 × 36 PNG to avoid macOS rendering errors with the SVG mask. After editing the SVG, regenerate the PNG with `rsvg-convert -w 36 -h 36 -o icons/MenuBarIcon.png icons/MenuBarIcon.svg`.
 
 ## How it works
 

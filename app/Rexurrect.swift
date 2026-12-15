@@ -31,7 +31,8 @@ private let rexServerWaitIntervalNanoseconds: UInt64 = 500_000_000
 
 /// The custom menu bar icon bundled by build.sh (MenuBarIcon.pdf/.svg/.png), drawn as a template image.
 private let customMenuBarIcon: NSImage? = {
-    for fileExtension in ["pdf", "svg", "png"] {
+    // Prefer the pre-rendered template. AppKit logs graphics errors decoding the SVG mask.
+    for fileExtension in ["png", "pdf", "svg"] {
         guard let url = Bundle.main.url(forResource: "MenuBarIcon", withExtension: fileExtension),
               let image = NSImage(contentsOf: url) else { continue }
         image.isTemplate = true
@@ -230,6 +231,7 @@ final class CheckpointModel: ObservableObject {
 
     var pendingCount: Int { plan?.items.filter { $0.action == "run" }.count ?? 0 }
     var closedCount: Int { plan?.items.filter { $0.reason == "closed" }.count ?? 0 }
+    var failedCount: Int { plan?.items.filter { $0.reason == "failed" }.count ?? 0 }
 
     private init() {
         Task { await start() }
@@ -304,7 +306,7 @@ final class CheckpointModel: ObservableObject {
     private func offerRestoreIfAnythingLeft() async {
         await loadPlan()
         // Rex may have brought every conversation back itself: then there is nothing to ask.
-        guard pendingCount > 0 || planError != nil else { return }
+        guard pendingCount > 0 || failedCount > 0 || planError != nil else { return }
         showRestoreWindow()
     }
 
@@ -424,9 +426,12 @@ final class CheckpointModel: ObservableObject {
         let generation = statusGeneration
         let result = await runCheckpointJSON(CheckpointStatus.self, ["status"])
         guard generation > appliedStatusGeneration else { return }
-        if case .success(let value) = result {
+        switch result {
+        case .success(let value):
             status = value
             appliedStatusGeneration = generation
+        case .failure(let error):
+            lastMessage = error.localizedDescription
         }
         if waitingForAutoRestore, autoRestoreSettled {
             await finishWaitingForAutoRestore()
@@ -458,8 +463,13 @@ final class CheckpointModel: ObservableObject {
         switch await runCheckpointJSON(RestoreResult.self, ["restore", file, "--apply"] + (reopenClosed ? ["--reopen-closed"] : [])) {
         case .success(let value):
             let resumed = value.items.filter { $0.action == "run" }.count
-            lastMessage = "Resumed \(resumed) pane\(resumed == 1 ? "" : "s")"
-            await openRexIfClosed(bringToFront: true)
+            let failures = value.items.filter { $0.reason == "failed" }
+            if let first = failures.first {
+                lastMessage = "Sent \(resumed), failed \(failures.count). \(first.windowLabel) — \(first.detail)"
+            } else {
+                lastMessage = "Resumed \(resumed) pane\(resumed == 1 ? "" : "s")"
+                await openRexIfClosed(bringToFront: true)
+            }
         case .failure(let error):
             // lastMessage, not planError: the plan reload below would clear planError at once.
             lastMessage = error.localizedDescription
@@ -555,7 +565,7 @@ struct RestoreView: View {
             if let message = model.lastMessage { Text(message).foregroundStyle(.secondary) }
             Spacer()
             if model.isBusy { ProgressView().controlSize(.small) }
-            Button("Refresh") { Task { await model.loadPlan() } }
+            Button(model.failedCount > 0 ? "Refresh to Retry" : "Refresh") { Task { await model.loadPlan() } }
                 .disabled(model.isBusy)
             if model.closedCount > 0 {
                 // Tabs closed since the reboot stay closed unless asked for.
@@ -582,8 +592,8 @@ struct PlanRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack {
-                Image(systemName: item.action == "run" ? "play.circle.fill" : "checkmark.circle")
-                    .foregroundStyle(item.action == "run" ? Color.accentColor : Color.secondary)
+                Image(systemName: item.reason == "failed" ? "exclamationmark.triangle" : (item.action == "run" ? "play.circle.fill" : "checkmark.circle"))
+                    .foregroundStyle(item.reason == "failed" ? Color.red : (item.action == "run" ? Color.accentColor : Color.secondary))
                 Text("\(item.sessionLabel) › \(item.windowLabel)").fontWeight(.medium)
                 Spacer()
                 Text(item.action == "run" ? "will resume (\(item.detail))" : item.detail)
