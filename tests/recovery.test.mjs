@@ -567,3 +567,205 @@ test("Rex chosen Claude ID prevents a duplicate when the session file is unverif
   assert.equal(s.restore(fixture, "--apply").code, 0);
   assert.deepEqual(s.calls(), []);
 });
+
+test("control characters in cwd or resume command are rejected before any terminal write", (t) => {
+  for (const ch of ["\r", "\n", "\x03", "\x08", "\x1b", "\x7f", "\x00", "\x9b"]) {
+    const s1 = sandbox(t, [{ ...pane, cwd: `/tmp/bad${ch}dir` }]);
+    assert.equal(s1.restore().json.items[0].reason, "failed");
+    assert.equal(s1.restore({}, "--apply").code, 1);
+    assert.deepEqual(s1.calls(), []);
+    assert.equal(s1.status().restoredThisBoot, false);
+
+    const s2 = sandbox(t, [{ ...pane, resume: ["codex", "resume", current, "--model", `m${ch}evil`] }]);
+    assert.equal(s2.restore().json.items[0].reason, "failed");
+    assert.equal(s2.restore({}, "--apply").code, 1);
+    assert.deepEqual(s2.calls(), []);
+    assert.equal(s2.status().restoredThisBoot, false);
+  }
+});
+
+test("shell quoting escapes backslashes outside single quotes for POSIX and fish safety", (t) => {
+  const s = sandbox(t, [{ ...pane, resume: ["codex", "resume", current, "--model", "foo\\'; evil #"] }]);
+  assert.equal(s.restore({}, "--apply").code, 0);
+  const sent = s.calls()[0].at(-1);
+  assert.ok(sent.includes("'foo'\\\\''\\''; evil #'"), `unexpected quoting: ${sent}`);
+  assert.equal(s.restore().json.items[0].blockId, blockId);
+});
+
+test("slow startup settles stranded pending once the conversation is observed open", (t) => {
+  const s = sandbox(t);
+  addThreads(s);
+  s.restore();
+  assert.equal(s.restore({ pending: true }, "--apply").code, 1);
+  const before = Object.values(s.read("restore-record.json").panes)[0];
+  assert.ok(before.pending);
+
+  // Slow startup finished: Codex is now running the conversation.
+  const settled = s.restore({ program: "codex" });
+  assert.equal(settled.code, 0);
+  assert.match(settled.json.items[0].detail, /already open/);
+  const after = Object.values(s.read("restore-record.json").panes)[0];
+  assert.equal(after.pending, undefined);
+  assert.equal(after.observed, before.pending);
+
+  // A later non-zero exit (>30s after launch) must not trigger a spurious relaunch.
+  const record = s.read("restore-record.json");
+  const key = Object.keys(record.panes)[0];
+  record.panes[key].at = new Date(Date.now() - 60_000).toISOString();
+  s.put("restore-record.json", record);
+  s.put("launch-" + after.observed + ".result", "failed");
+  const later = s.restore();
+  assert.equal(later.code, 0);
+  assert.equal(later.json.items[0].action, "skip");
+  assert.match(later.json.items[0].detail, /already resumed/);
+
+  // Another checkpoint referencing the same block is no longer blocked as unconfirmed.
+  const other = join(s.state, "other.json");
+  s.put("other.json", { savedAt: "2000-01-01T00:01:00.000Z", panes: [{ ...pane, resume: ["codex", "resume", previous] }] });
+  assert.equal(s.restore({}, other).json.items[0].action, "run");
+});
+
+test("newly created tab waits through shell-init child processes before sending", (t) => {
+  const s = sandbox(t, [{ ...pane, blockId: lost, windowLabel: "Other" }]);
+  const ok = s.restore({ newPrograms: ["login", "brew", "git", "starship", "zsh"] }, "--apply");
+  assert.equal(ok.code, 0);
+  assert.equal(ok.json.items[0].action, "run");
+  assert.deepEqual(s.calls().map((x) => x[0]), ["window", "send"]);
+  assert.equal(s.calls()[1][4], newBlock);
+
+  // A newly created tab that stays busy past timeout still never receives input.
+  const s2 = sandbox(t, [{ ...pane, blockId: lost, windowLabel: "Other" }]);
+  const busy = s2.restore({ newPrograms: ["login", "brew"] }, "--apply");
+  assert.equal(busy.code, 1);
+  assert.equal(busy.json.items[0].reason, "failed");
+  assert.match(busy.json.items[0].detail, /busy running brew/);
+  assert.deepEqual(s2.calls().map((x) => x[0]), ["window"]);
+});
+
+test("Claude value flags keep their operands when stripping prompts", (t) => {
+  const s = sandbox(t);
+  claudeFile(s, "start");
+  const flags = [
+    "--effort", "high",
+    "--allowed-tools", "Bash",
+    "--disallowed-tools", "WebFetch",
+    "--plugin-dir", "/tmp/p",
+    "--debug-file", "/tmp/d.log",
+    "--max-budget-usd", "5",
+    "--betas", "beta1",
+    "--agents", "{}",
+    "--autocompact", "120000",
+    "--file", "id:a.txt",
+    "--json-schema", "{}",
+    "--input-format", "text",
+  ];
+  // 1. claudeFlagsBeforePrompt (Claude session file + exact argv)
+  const exact = ["claude", ...flags, "initial prompt"];
+  assert.equal(s.run({ program: "claude", exact }, "save").code, 0);
+  assert.deepEqual(s.read("latest.json").panes[0].resume, ["claude", "--resume", current, ...flags]);
+
+  // 2. withoutClaudePrompt (Rex chosen record)
+  const rexCmd = ["claude", "--resume", current, ...flags, "initial prompt"];
+  assert.equal(s.run({ program: "claude", records: [{ chosen: true, command: rexCmd }] }, "save").code, 0);
+  assert.deepEqual(s.read("latest.json").panes[0].resume, ["claude", "--resume", current, ...flags]);
+});
+
+test("missing working directory fails even when mayCreate is false on an existing idle tab", (t) => {
+  const s = sandbox(t, [{ ...pane, cwd: "/nonexistent-rr-test-directory" }]);
+  s.put("open-since-boot.json", { boot, keys: [current] });
+  const dry = s.restore();
+  assert.equal(dry.code, 1);
+  assert.equal(dry.json.items[0].reason, "failed");
+  assert.match(dry.json.items[0].detail, /Working directory unavailable/);
+  assert.equal(s.restore({}, "--apply").code, 1);
+  assert.deepEqual(s.calls(), []);
+
+  // A genuinely closed tab with !mayCreate still reports closed, not failed.
+  const s2 = sandbox(t, [{ ...pane, blockId: lost, cwd: "/nonexistent-rr-test-directory" }]);
+  s2.put("open-since-boot.json", { boot, keys: [current] });
+  assert.equal(s2.restore().json.items[0].reason, "closed");
+});
+
+test("retrying a failed tab never frees a block owned by another pane or leaks reservation on skip", (t) => {
+  // Case A: pane1 failed earlier in blockId, which is pane2's own blockId in the checkpoint.
+  const s1 = sandbox(t, [
+    { ...pane, blockId: lost, windowLabel: "Tab" },
+    { ...pane, blockId, windowLabel: "Tab", resume: ["codex", "resume", previous] },
+  ]);
+  const failedId = "10000000-0000-4000-8000-0000000000aa";
+  s1.put("restore-record.json", { boot, panes: { [savedAt + "#" + lost]: { sessionId, blockId, at: new Date().toISOString(), observed: failedId } } });
+  s1.put("launch-" + failedId + ".result", "failed");
+  assert.equal(s1.restore({}, "--apply").code, 0);
+  assert.deepEqual(s1.calls().filter((x) => x[0] === "send").map((x) => x[4]), [newBlock, blockId]);
+
+  // Case B: pane1 failed earlier in blockId, then skips due to missing cwd; pane2 must not steal blockId.
+  const lost2 = "block:10000000-0000-4000-8000-000000000009";
+  const s2 = sandbox(t, [
+    { ...pane, blockId: lost, windowLabel: "Tab", cwd: "/nonexistent-rr-test-directory" },
+    { ...pane, blockId: lost2, windowLabel: "Tab", resume: ["codex", "resume", previous] },
+  ]);
+  s2.put("restore-record.json", { boot, panes: { [savedAt + "#" + lost]: { sessionId, blockId, at: new Date().toISOString(), observed: failedId } } });
+  s2.put("launch-" + failedId + ".result", "failed");
+  const res = s2.restore({}, "--apply");
+  assert.equal(res.code, 1);
+  assert.equal(res.json.items[0].reason, "failed");
+  assert.equal(res.json.items[1].action, "run");
+  assert.deepEqual(s2.calls().filter((x) => x[0] === "send").map((x) => x[4]), [newBlock]);
+});
+
+test("pwd null falls back to home, empty pwd is rejected, and empty ps output falls back to program name", (t) => {
+  const s = sandbox(t);
+  assert.equal(s.run({ program: "htop", fgCwd: null, pwd: '{"pwd":null}', psArgs: "   \n" }, "save").code, 0);
+  const saved = s.read("latest.json").panes[0];
+  assert.equal(saved.cwd, s.home);
+  assert.deepEqual(saved.resume, ["htop"]);
+
+  const badPwd = s.run({ program: "htop", fgCwd: null, pwd: '{"pwd":""}' }, "save");
+  assert.equal(badPwd.code, 1);
+  assert.match(badPwd.error, /last checkpoint stands/);
+});
+
+test("Kimi -S and --session flags prevent duplicate restores", (t) => {
+  for (const resume of [
+    ["kimi", "-S", current],
+    ["kimi", "--session", current],
+    ["kimi", `--session=${current}`],
+    ["kimi", `-S=${current}`],
+  ]) {
+    const s = sandbox(t, [{ ...pane, blockId: lost, program: "kimi", source: "rex", resume }]);
+    const fixture = { program: "kimi", exact: ["kimi", "-S", current] };
+    assert.match(s.restore(fixture).json.items[0].detail, /already open/);
+    assert.equal(s.restore(fixture, "--apply").code, 0);
+    assert.deepEqual(s.calls(), []);
+  }
+});
+
+test("dash-prefixed window and session labels never break rex new or window new flag parsing", (t) => {
+  const s1 = sandbox(t, [{ ...pane, blockId: lost, windowLabel: "-dash-tab" }]);
+  assert.equal(s1.restore({}, "--apply").code, 0);
+  const winNew = s1.calls().find((x) => x[0] === "window" && x[1] === "new");
+  const winRename = s1.calls().find((x) => x[0] === "window" && x[1] === "rename");
+  assert.ok(winNew && !winNew.includes("-dash-tab"), `dash label passed to window new: ${JSON.stringify(winNew)}`);
+  assert.deepEqual(winRename, ["window", "rename", "-s", sessionId, "--", "window:10000000-0000-4000-8000-000000000099", "-dash-tab"]);
+
+  const s2 = sandbox(t, [{ ...pane, blockId: lost, sessionLabel: "-dash-session", windowLabel: "-dash-tab" }]);
+  assert.equal(s2.restore({ noSessions: true }, "--apply").code, 0);
+  const sesNew = s2.calls().find((x) => x[0] === "new");
+  const sesRename = s2.calls().find((x) => x[0] === "session" && x[1] === "rename");
+  assert.ok(sesNew && !sesNew.includes("-dash-session"), `dash session label passed to new: ${JSON.stringify(sesNew)}`);
+  assert.ok(sesNew.includes("--window=-dash-tab"), `missing --window=-dash-tab: ${JSON.stringify(sesNew)}`);
+  assert.deepEqual(sesRename, ["session", "rename", "--", "session:10000000-0000-4000-8000-000000000099", "-dash-session"]);
+});
+
+test("-fish and -sh login shells are recognized as idle shells and ps/sysctl suppress stderr", (t) => {
+  for (const shell of ["-fish", "-sh"]) {
+    const s = sandbox(t);
+    assert.equal(s.run({ program: shell, checkStdio: true }, "save").code, 0);
+    assert.equal(s.read("latest.json").panes[0].source, "shell");
+    assert.equal(s.read("latest.json").panes[0].resume, null);
+
+    const s2 = sandbox(t);
+    assert.equal(s2.restore({ program: shell, checkStdio: true }, "--apply").code, 0);
+    assert.equal(s2.calls().length, 1);
+  }
+});

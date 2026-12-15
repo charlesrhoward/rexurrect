@@ -84,7 +84,7 @@ const REX_CALL_TIMEOUT_MS = 20_000;
 const LATEST = join(STATE_DIR, "latest.json");
 const CODEX_DB = join(homedir(), ".codex/state_5.sqlite");
 const CLAUDE_SESSIONS_DIR = join(homedir(), ".claude/sessions");
-const SHELLS = new Set(["zsh", "bash", "sh", "fish", "login", "-zsh", "-bash"]);
+const SHELLS = new Set(["zsh", "bash", "sh", "fish", "login", "-zsh", "-bash", "-fish", "-sh"]);
 const SPINNER_PREFIX = /^[\u2800-\u28ff] /u;
 
 const CHECKPOINT_FILE = /^checkpoint-.*\.json$/;
@@ -145,7 +145,7 @@ const validReply = (args: string[], data: unknown): boolean => {
     }
     case "title": return typeof data.title === "string";
     case "input_mode": return typeof data.canonical === "boolean" && typeof data.echo === "boolean" && typeof data.signals === "boolean";
-    case "pwd": return data.pwd === undefined || typeof data.pwd === "string";
+    case "pwd": return data.pwd == null || nonempty(data.pwd);
     case "program_resume_records": return Array.isArray(data.records) &&
       data.records.every((r) => object(r) && (!r.chosen || (stringList(r.command) && (r.cwd == null || nonempty(r.cwd)))));
     default: return false;
@@ -185,7 +185,11 @@ const exactArgv = ({ pid, argv0 }: NonNullable<RexProcess["foreground"]>): strin
 
 const processArgv = (pid: number): string[] => {
   try {
-    return execFileSync("ps", ["-o", "args=", "-p", String(pid)], { encoding: "utf8" }).trim().split(/\s+/);
+    const text = execFileSync("ps", ["-o", "args=", "-p", String(pid)], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    return text ? text.split(/\s+/) : [];
   } catch {
     return [];
   }
@@ -250,8 +254,13 @@ const codexFlags = (argv: string[]): string[] => {
 
 const CLAUDE_VALUE_FLAGS = new Set([
   "--resume", "-r", "--add-dir", "--model", "--permission-mode", "--settings", "--mcp-config", "--agent",
-  "--fallback-model", "--session-id", "--append-system-prompt", "--system-prompt", "--allowedTools",
-  "--disallowedTools", "--name", "-n",
+  "--agents", "--fallback-model", "--session-id", "--append-system-prompt", "--append-system-prompt-file",
+  "--system-prompt", "--system-prompt-file", "--system-prompt-snapshot", "--allowedTools", "--allowed-tools",
+  "--disallowedTools", "--disallowed-tools", "--tools", "--name", "-n", "--effort", "--plugin-dir",
+  "--plugin-url", "--debug-file", "--max-budget-usd", "--max-turns", "--betas", "--autocompact", "--file",
+  "--json-schema", "--input-format", "--output-format", "--setting-sources", "--environment",
+  "--permission-prompts", "--permission-prompt-tool", "--remote-control-session-name-prefix",
+  "-d", "--debug", "-w", "--worktree", "--from-pr", "--teleport", "--remote-control", "--prompt-suggestions",
 ]);
 
 /**
@@ -375,7 +384,7 @@ const describePane = (
   const { sessionId, blockId } = base;
   const foreground = callBlock<RexProcess>(sessionId, blockId, "process")?.foreground;
   if (!foreground) return undefined; // Exited --keep-open tab, or a failure counted by rexJson.
-  const pwd = callBlock<{ pwd?: string }>(sessionId, blockId, "pwd")?.pwd ?? homedir();
+  const pwd = callBlock<{ pwd?: string | null }>(sessionId, blockId, "pwd")?.pwd || homedir();
   const title = callBlock<{ title?: string }>(sessionId, blockId, "title")?.title ?? "";
   const program = programName(foreground);
   const cwd = foreground?.cwd ?? pwd;
@@ -534,7 +543,11 @@ const pruneCheckpoints = (): void => {
     } catch { /* Another save may already have pruned it. */ }
   }
   for (const file of listCheckpoints().slice(KEEP_AT_LEAST)) {
-    if (statSync(file).mtimeMs < cutoff) unlinkSync(file);
+    try {
+      if (statSync(file).mtimeMs < cutoff) unlinkSync(file);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
   }
 };
 
@@ -545,7 +558,7 @@ const pruneCheckpoints = (): void => {
  */
 const bootSeconds = (): number => {
   try {
-    const seconds = Number(execFileSync("/usr/sbin/sysctl", ["-n", "kern.boottime"], { encoding: "utf8" }).match(/sec = (\d+)/)?.[1]);
+    const seconds = Number(execFileSync("/usr/sbin/sysctl", ["-n", "kern.boottime"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).match(/sec = (\d+)/)?.[1]);
     if (seconds > 0) return seconds;
   } catch {
     // fall through to uptime
@@ -631,7 +644,7 @@ const sameWhitespace = (text: string): string => text.trim().replace(/\s+/g, " "
 /** A process's start time as ps prints it in the C locale and UTC (the format Claude writes). */
 const processStart = (pid: number): string | undefined => {
   try {
-    const text = execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", env: { ...process.env, TZ: "UTC", LC_ALL: "C" } });
+    const text = execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], env: { ...process.env, TZ: "UTC", LC_ALL: "C" } });
     return sameWhitespace(text) || undefined;
   } catch {
     return undefined;
@@ -648,7 +661,7 @@ const isSameProcess = (pid: number, started: string | undefined): boolean => {
   }
   // Lock from an older version without a start time: accept only a running rexurrect.
   try {
-    return execFileSync("ps", ["-o", "args=", "-p", String(pid)], { encoding: "utf8" }).includes("rexurrect");
+    return execFileSync("ps", ["-o", "args=", "-p", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).includes("rexurrect");
   } catch {
     return true;
   }
@@ -877,7 +890,14 @@ const show = (file?: string): void => {
   }
 };
 
-const shellQuote = (arg: string): string => (/^[\w@%+=:,./-]+$/.test(arg) ? arg : `'${arg.replaceAll("'", "'\\''")}'`);
+const CONTROL_CHARS = /[\x00-\x1f\x7f-\x9f]/;
+const hasControlChars = (text: string): boolean => CONTROL_CHARS.test(text);
+const shellQuote = (arg: string): string => {
+  if (hasControlChars(arg)) throw new Error("Refusing to shell-quote control characters");
+  if (/^[\w@%+=:,./-]+$/.test(arg)) return arg;
+  // Escape both ' and \ outside single quotes so POSIX shells (sh/bash/zsh) and fish parse them identically.
+  return `'${arg.replace(/[\\']/g, (ch) => (ch === "\\" ? "'\\\\'" : "'\\''"))}'`;
+};
 
 const BLOCK_ID = /^block:[0-9a-f-]{36}$/;
 const SESSION_ID = /^session:[0-9a-f-]{36}$/;
@@ -890,7 +910,7 @@ const createdTab = (raw: string, newSession: boolean) => {
     if (!Array.isArray(tab.block_ids) || tab.block_ids.length !== 1 ||
         !nonempty(blockId) || !BLOCK_ID.test(blockId)) return;
     if (newSession && (!nonempty(data.session_id) || !SESSION_ID.test(data.session_id))) return;
-    return { blockId, sessionId: data.session_id as string };
+    return { blockId, sessionId: data.session_id as string, windowId: nonempty(tab.window_id) ? tab.window_id : undefined };
   } catch {
     return undefined;
   }
@@ -906,9 +926,9 @@ const CONVERSATION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-
 const conversationId = (command: string[]): string | undefined => {
   for (let index = 0; index < command.length; index++) {
     const arg = command[index];
-    const inline = arg.match(/^(?:--(?:resume|session-id|conversation)|-r)=(.+)$/)?.[1];
+    const inline = arg.match(/^(?:--(?:resume|session-id|session|conversation)|-[rS])=(.+)$/)?.[1];
     if (inline && CONVERSATION_ID.test(inline)) return inline.toLowerCase();
-    if (!["--resume", "-r", "resume", "--session-id", "--conversation"].includes(arg)) continue;
+    if (!["--resume", "-r", "resume", "--session-id", "--session", "-S", "--conversation"].includes(arg)) continue;
     // The id is the next argument that isn't a flag; flags may come first (codex resume --x <id>).
     for (let j = index + 1; j < command.length; j++) {
       const next = command[j];
@@ -976,7 +996,7 @@ const runningConversations = (sessionIds: string[]): OpenConversations | undefin
           // An in-app thread switch leaves the original resume ID in ps. Match
           // the live title just like save, but never infer "open" from recency.
           const title = callBlock<{ title: string }>(sessionId, blockId, "title")?.title ?? "";
-          const cwd = foreground.cwd ?? callBlock<{ pwd?: string }>(sessionId, blockId, "pwd")?.pwd;
+          const cwd = foreground.cwd || callBlock<{ pwd?: string | null }>(sessionId, blockId, "pwd")?.pwd || undefined;
           const matches = cwd ? codexMatches(db, title, cwd) : [];
           if (matches.length === 1) ids.add(matches[0].id.toLowerCase());
           else {
@@ -1080,22 +1100,44 @@ const resolveTarget = (
     if (reusable && isExcluded(rules, liveSessions.get(sessionId)!, reusable)) return { skip: EXCLUDED };
     if (reusable) return { sessionId, blockId: reusable, created: "idle tab with its label" };
     if (!apply) return { sessionId, blockId: "(new tab)", created: "new tab" };
-    const output = rex("window", "new", "-s", sessionId, pane.windowLabel, "-c", pane.cwd, "--focus=false", "--json");
-    const blockId = createdTab(output, false)?.blockId;
-    return blockId ? { sessionId, blockId, created: "new tab" } : { skip: "could not create a tab", reason: "failed" };
+    const safeWindowLabel = pane.windowLabel && !pane.windowLabel.startsWith("-");
+    const output = rex(
+      "window", "new", "-s", sessionId,
+      ...(safeWindowLabel ? [pane.windowLabel] : []),
+      "-c", pane.cwd, "--focus=false", "--json",
+    );
+    const created = createdTab(output, false);
+    if (!created) return { skip: "could not create a tab", reason: "failed" };
+    if (pane.windowLabel.startsWith("-") && created.windowId) {
+      const failures = rexFailures;
+      rex("window", "rename", "-s", sessionId, "--", created.windowId, pane.windowLabel);
+      rexFailures = failures;
+    }
+    return { sessionId, blockId: created.blockId, created: "new tab" };
   }
 
   if (!mayCreate) return { skip: CLOSED_SINCE_BOOT, reason: "closed" };
   if (!apply) return { sessionId: "(new session)", blockId: "(new tab)", created: "new session" };
-  const output = rex("new", pane.sessionLabel, "-c", pane.cwd, "--window", pane.windowLabel, "--json");
+  const safeSessionLabel = pane.sessionLabel && !pane.sessionLabel.startsWith("-");
+  const output = rex(
+    "new",
+    ...(safeSessionLabel ? [pane.sessionLabel] : []),
+    "-c", pane.cwd, `--window=${pane.windowLabel}`, "--json",
+  );
   const created = createdTab(output, true);
   if (!created) return { skip: "could not create a session", reason: "failed" };
   const { sessionId: newSessionId, blockId } = created;
+  if (pane.sessionLabel.startsWith("-")) {
+    const failures = rexFailures;
+    rex("session", "rename", "--", newSessionId, pane.sessionLabel);
+    rexFailures = failures;
+  }
   liveSessions.set(newSessionId, pane.sessionLabel);
   return { sessionId: newSessionId, blockId, created: "new session" };
 };
 
 interface PlanItem {
+  blockId: string;
   sessionLabel: string;
   windowLabel: string;
   program: string;
@@ -1347,6 +1389,7 @@ const restoreUnlocked = (file: string, apply: boolean, reopenClosed: boolean): R
   // Tabs this pass or an earlier one this boot sent a command to: never reuse them for another pane.
   // Also every saved pane's own tab: reusing one for another pane would put two commands in it.
   const taken = new Set([...Object.values(record.panes).map((entry) => entry.blockId), ...checkpoint.panes.map((pane) => pane.blockId)]);
+  const claimedThisPass = new Set<string>();
   const ownBlock = process.env.REX_BLOCK;
   if (ownBlock) taken.add(ownBlock);
   const excludeRules = loadExcludeRules();
@@ -1357,8 +1400,15 @@ const restoreUnlocked = (file: string, apply: boolean, reopenClosed: boolean): R
     const manualClaude = pane.source === "claude-unverified" ||
       (pane.source === "relaunch" && (pane.program === "claude" || pane.resume[0].split("/").pop() === "claude"));
     const unresolved = manualClaude || pane.source === "codex-guess";
-    const command = manualClaude ? "claude --resume" : unresolved ? "codex resume" : `cd ${shellQuote(pane.cwd)} && ${pane.resume.map(shellQuote).join(" ")}`;
-    const base = { sessionLabel: pane.sessionLabel, windowLabel: pane.windowLabel, program: pane.program, source: pane.source, command, note: pane.note };
+    const unsafeChars = !unresolved && (hasControlChars(pane.cwd) || pane.resume.some(hasControlChars));
+    const command = manualClaude
+      ? "claude --resume"
+      : unresolved
+        ? "codex resume"
+        : unsafeChars
+          ? `cd ${JSON.stringify(pane.cwd)} && ${pane.resume.map((arg) => JSON.stringify(arg)).join(" ")}`
+          : `cd ${shellQuote(pane.cwd)} && ${pane.resume.map(shellQuote).join(" ")}`;
+    const base = { blockId: pane.blockId, sessionLabel: pane.sessionLabel, windowLabel: pane.windowLabel, program: pane.program, source: pane.source, command, note: pane.note };
     if (isExcluded(excludeRules, pane.sessionLabel, pane.blockId)) {
       items.push({ ...base, action: "skip", detail: EXCLUDED });
       continue;
@@ -1372,8 +1422,45 @@ const restoreUnlocked = (file: string, apply: boolean, reopenClosed: boolean): R
         detail: manualClaude ? "No verified Claude session. Select the conversation manually." : "No verified Codex thread. Select the conversation manually." });
       continue;
     }
+    if (unsafeChars) {
+      items.push({ ...base, action: "skip", reason: "failed", detail: "Command or working directory contains control characters; run it manually." });
+      continue;
+    }
     const id = conversationId(pane.resume);
     if (id && openConversations.ids.has(id)) {
+      const key = recordKey(checkpoint, pane);
+      const settledTokens = new Map<string, string>();
+      for (const [entryKey, entry] of Object.entries(record.panes)) {
+        if (entry.pending && (entryKey === key || entry.conversation === id)) {
+          settledTokens.set(entryKey, entry.pending);
+          entry.observed = entry.pending;
+          delete entry.pending;
+        }
+      }
+      if (settledTokens.size > 0) {
+        if (apply) {
+          saveRestoreRecord(record);
+        } else {
+          const release = acquireRestoreLock();
+          if (release) {
+            try {
+              const fresh = loadRestoreRecord();
+              let changed = false;
+              for (const [entryKey, token] of settledTokens) {
+                const entry = fresh.panes[entryKey];
+                if (entry?.pending === token) {
+                  entry.observed = token;
+                  delete entry.pending;
+                  changed = true;
+                }
+              }
+              if (changed) saveRestoreRecord(fresh);
+            } finally {
+              release();
+            }
+          }
+        }
+      }
       items.push({ ...base, action: "skip", detail: "conversation already open in a tab" });
       continue;
     }
@@ -1427,30 +1514,45 @@ const restoreUnlocked = (file: string, apply: boolean, reopenClosed: boolean): R
         items.push({ ...base, action: "skip", detail: `already resumed at ${earlier.at.slice(11, 16)} UTC` });
         continue;
       }
-      taken.delete(earlier.blockId);
     }
     // Its tab was open at some point since the reboot and is gone now: the user closed it.
     // A failed launch in a still-open replacement tab is a retry, even
     // when the app saw it alive during its automatic post-restore refresh.
     const mayCreate = stillOpen || reopenClosed || ![paneKey(pane), seenKey(pane)].some((key) => key && openSinceTheBoot.has(key));
-    if (mayCreate) {
+    const cwdAvailable = (): boolean => {
       try {
-        if (!statSync(pane.cwd).isDirectory()) throw new Error();
+        return statSync(pane.cwd).isDirectory();
       } catch {
-        items.push({ ...base, action: "skip", reason: "failed", detail: "Working directory unavailable. Restore it and retry." });
-        continue;
+        return false;
       }
+    };
+    if (mayCreate && !cwdAvailable()) {
+      items.push({ ...base, action: "skip", reason: "failed", detail: "Working directory unavailable. Restore it and retry." });
+      continue;
     }
-    const target = resolveTarget(pane, liveSessions, apply, taken, mayCreate, excludeRules);
+    const canReuseEarlier = stillOpen &&
+      earlier.blockId !== ownBlock &&
+      !checkpoint.panes.some((other) => other !== pane && other.blockId === earlier.blockId) &&
+      !Object.entries(record.panes).some(([otherKey, entry]) => otherKey !== key && entry.blockId === earlier.blockId) &&
+      !claimedThisPass.has(earlier.blockId);
+    const takenForPane = canReuseEarlier
+      ? new Set([...taken].filter((blockId) => blockId !== earlier.blockId))
+      : taken;
+    const target = resolveTarget(pane, liveSessions, apply, takenForPane, mayCreate, excludeRules);
     if ("skip" in target) {
       items.push({ ...base, action: "skip", detail: target.skip, reason: target.reason });
       continue;
     }
+    if (!mayCreate && !cwdAvailable()) {
+      items.push({ ...base, action: "skip", reason: "failed", detail: "Working directory unavailable. Restore it and retry." });
+      continue;
+    }
     if (apply) {
-      // A brand-new Mac terminal starts with login before its shell is ready.
+      // A brand-new Mac terminal runs login and shell init commands (e.g. brew, git, starship)
+      // before its interactive shell prompt is ready. Wait for IDLE, but never send if it stays busy.
       const isNew = target.created === "new tab" || target.created === "new session";
       let running = foregroundOf(target.sessionId, target.blockId);
-      for (let tries = 0; isNew && (running === "login" || running === undefined || running === "shell reading input") && tries < 10; tries++) {
+      for (let tries = 0; isNew && running !== IDLE && running !== EXITED && tries < 25; tries++) {
         sleepMs(200);
         running = foregroundOf(target.sessionId, target.blockId);
       }
@@ -1482,6 +1584,7 @@ const restoreUnlocked = (file: string, apply: boolean, reopenClosed: boolean): R
       if (rexFailures !== failuresBefore) {
         if (deliveryUncertain) {
           taken.add(target.blockId);
+          claimedThisPass.add(target.blockId);
           if (id) openConversations.ids.add(id);
         } else {
           if (earlier) record.panes[key] = earlier;
@@ -1492,6 +1595,7 @@ const restoreUnlocked = (file: string, apply: boolean, reopenClosed: boolean): R
         continue;
       }
       taken.add(target.blockId);
+      claimedThisPass.add(target.blockId);
       const outcome = launchStatus(record.panes[key], pane, true);
       if (outcome !== "ok") {
         if (outcome === "pending" && id) openConversations.ids.add(id);
@@ -1503,6 +1607,7 @@ const restoreUnlocked = (file: string, apply: boolean, reopenClosed: boolean): R
       saveRestoreRecord(record);
     }
     taken.add(target.blockId);
+    claimedThisPass.add(target.blockId);
     if (id) openConversations.ids.add(id);
     items.push({ ...base, action: "run", detail: target.created || "same pane" });
   }
