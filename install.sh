@@ -29,9 +29,6 @@ if [[ $node_version == v22.[0-5].* || ( $node_version != v2[2-9].* && $node_vers
 fi
 
 mkdir -p "$bin_dir" "$state_dir" "$agents_dir"
-cp "$repo/bin/rexurrect.ts" "$repo/bin/rexurrect-run" "$bin_dir/"
-ln -sf "$bin_dir/rexurrect-run" "$bin_dir/rexurrect"
-echo "Installed $bin_dir/rexurrect"
 
 # Writes a LaunchAgent that runs `rexurrect <command>` and (re)loads it.
 install_agent() {
@@ -62,6 +59,15 @@ if (( want_app )); then
   if (( want_auto_restore )); then defaults write io.github.charlesrhoward.rexurrect wantsAutoRestore -bool true; fi
   "$repo/app/build.sh"
 else
+  if xcode-select -p >/dev/null 2>&1; then
+    clang -Wall -Wextra -O2 "$repo/bin/rexurrect-argv.c" -o "$bin_dir/rexurrect-argv.$$"
+    mv "$bin_dir/rexurrect-argv.$$" "$bin_dir/rexurrect-argv"
+  else
+    echo "Command Line Tools unavailable. Codex launch options will not be copied." >&2
+  fi
+  cp "$repo/bin/rexurrect.ts" "$repo/bin/rexurrect-run" "$bin_dir/"
+  ln -sf "$bin_dir/rexurrect-run" "$bin_dir/rexurrect"
+  echo "Installed $bin_dir/rexurrect"
   install_agent autosave save "<key>StartInterval</key><integer>900</integer><key>RunAtLoad</key><false/><key>LowPriorityIO</key><true/>"
   if (( want_auto_restore )); then install_agent autorestore autorestore "<key>RunAtLoad</key><true/>"; fi
 fi

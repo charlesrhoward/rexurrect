@@ -29,7 +29,7 @@ Nothing was sent. Add --apply to run these.
 - **Resumes each conversation, not just the program.**
   - Claude and Kimi: Rex's own resume record, minus the original prompt, so the agent isn't sent it twice.
     A Claude started before Rex's hook was installed has no record; its conversation id comes from Claude's own session file instead.
-  - Codex uses the pane title and working directory to look up the current thread in `~/.codex/state_5.sqlite`. A unique live match takes priority over the ID used to launch Codex. Restore pauses a possible duplicate if it can't identify the open thread. It keeps single-word model, profile, sandbox and approval options. It omits prompts, attachments, arbitrary config overrides and remote connection details.
+  - Codex uses the pane title and working directory to look up the current thread in `~/.codex/state_5.sqlite`. If there is no unique match, choose the conversation manually. Rexurrect also skips guesses from older checkpoints. It keeps supported model, profile, sandbox and approval options and omits prompts, attachments, arbitrary config overrides and remote connection details.
   - Antigravity: `--continue`.
   - Anything else is relaunched with its original command line.
 - **Never interrupts running work, never opens a conversation twice.** A pane that is already busy is skipped, and so is any conversation already open in any tab. Missing tabs and sessions are recreated. Only one restore runs at a time: the app waits while Restore at Login is working, and a manual Resume counts as this boot's restore. A tab you close after the reboot stays closed: Resume only recreates tabs that haven't been open since the boot (`rexurrect restore --apply --reopen-closed` brings closed ones back).
@@ -83,7 +83,9 @@ Checkpoints are kept in `~/.local/state/rexurrect/`. Anything older than 14 days
 
 ## Recovery and retries
 
-Restore only sends commands to a confirmed shell. If Rex cannot confirm a command or answer a safety check, the CLI exits with an error and leaves the boot eligible for another restore. Check the affected tab before retrying. Use **Refresh** and **Resume** in the app, or repeat the CLI command. A retry skips commands already sent to tabs that are still open.
+Restore skips shell scripts, shells reading line input and finished tabs. Before sending a command it checks the directory, shell invocation, terminal mode and current exclusions. After delivery it checks for a successful shell exit or a stable foreground process. An error reported by the shell within the first 30 seconds also makes an observed launch eligible for retry.
+
+If delivery is uncertain, inspect the tab before retrying. If the program never started, close that tab and use **Refresh** and **Resume** in the app, or repeat the CLI command. Until then the tab stays reserved to prevent a duplicate. A failed launch with a confirmed error can be retried directly.
 
 Automatic selection skips damaged snapshots and prefers the newest readable checkpoint from before boot. A good `latest.json` can repair its damaged dated copy. Each save replaces both files atomically, one file at a time. Naming a specific damaged file returns an error.
 
@@ -95,7 +97,7 @@ The menu bar uses a 36 × 36 PNG to avoid macOS rendering errors with the SVG ma
 
 ## How it works
 
-`rexurrect` is a single TypeScript file that Node runs directly, with no dependencies and no build step. It asks the Rex CLI about each pane (`block call … process / pwd / title / program_resume_records`) and always passes `--autostart=false`, so a scheduled save can never start a Rex server on its own. Rexurrect.app is one SwiftUI file with a small build script.
+Node runs the TypeScript CLI directly. The installer compiles a small macOS helper to preserve Codex argument boundaries, including paths with spaces. A CLI-only installation without Command Line Tools omits Codex options. The CLI asks Rex about each pane and always passes `--autostart=false`, so a scheduled save cannot start a Rex server on its own. Rexurrect.app is one SwiftUI file with a small build script.
 
 Rexurrect is not affiliated with Rex or Superlogical.
 

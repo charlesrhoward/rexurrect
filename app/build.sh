@@ -15,8 +15,7 @@ trap 'rm -rf "$build_dir"' EXIT
 # The app runs the CLI in ~/.local/bin; install the one from this checkout so the two match.
 bin_dir="$HOME/.local/bin"
 mkdir -p "$bin_dir"
-cp "$source_dir/../bin/rexurrect.ts" "$source_dir/../bin/rexurrect-run" "$bin_dir/"
-ln -sf "$bin_dir/rexurrect-run" "$bin_dir/rexurrect"
+clang -Wall -Wextra -O2 "$source_dir/../bin/rexurrect-argv.c" -o "$build_dir/rexurrect-argv"
 
 swiftc -parse-as-library -O -swift-version 5 -target arm64-apple-macos14.0 \
   "$source_dir/Rexurrect.swift" -o "$build_dir/Rexurrect"
@@ -32,6 +31,10 @@ if [[ -f "$icons_dir/AppIcon.png" ]]; then
   iconutil -c icns "$iconset" -o "$build_dir/AppIcon.icns"
   icon_plist_entry="<key>CFBundleIconFile</key><string>AppIcon</string>"
 fi
+
+mv "$build_dir/rexurrect-argv" "$bin_dir/rexurrect-argv"
+cp "$source_dir/../bin/rexurrect.ts" "$source_dir/../bin/rexurrect-run" "$bin_dir/"
+ln -sf "$bin_dir/rexurrect-run" "$bin_dir/rexurrect"
 
 # Quit the running copy before replacing it.
 if pgrep -x Rexurrect >/dev/null; then

@@ -65,7 +65,7 @@ test("failed input is retriable, successful retry records the boot exactly once"
   assert.equal(s.status().restoredThisBoot, true);
   assert.equal(s.restore({}, "--apply").json.items[0].action, "skip");
   assert.equal(s.calls().length, 2);
-  assert.equal(s.calls()[1].at(-1), "cd /tmp && codex resume " + current + "\r");
+  assert.ok(s.calls()[1].at(-1).startsWith("cd /tmp && codex resume " + current + " && printf ok"));
 });
 
 test("login restore reports incomplete, retries outstanding panes only", (t) => {
@@ -231,4 +231,135 @@ test("Codex aliases and inline values survive without selector flags or attachme
   assert.deepEqual(s.read("latest.json").panes[0].resume, [
     "codex", "resume", current, "-m", "modelB", "-p", "profileB", "--sandbox=read-only", "--yolo",
   ]);
+});
+
+test("scripts and shells waiting for input are never sent commands", (t) => {
+  const s = sandbox(t);
+  for (const fixture of [
+    { program: "bash", exact: ["/bin/bash", "-c", "read response"] },
+    { program: "sh", exact: ["sh", "job.sh"] },
+    { program: "zsh", canonical: true },
+  ]) {
+    assert.equal(s.restore(fixture).json.items[0].action, "skip");
+    assert.equal(s.restore(fixture, "--apply").json.items[0].action, "skip");
+  }
+  assert.deepEqual(s.calls(), []);
+});
+
+test("a finished keep-open tab cannot prevent other saves and restores", (t) => {
+  const s = sandbox(t);
+  const fixture = { finished: true };
+  assert.equal(s.run(fixture, "save").code, 0);
+  assert.equal(s.read("latest.json").panes.length, 1);
+  assert.equal(s.restore(fixture).json.items[0].action, "run");
+  assert.equal(s.restore(fixture, "--apply").code, 0);
+  assert.equal(s.calls().length, 1);
+});
+
+test("a missing working directory fails before a terminal write", (t) => {
+  const s = sandbox(t, [{ ...pane, cwd: "/nonexistent-rr-test-directory" }]);
+  assert.equal(s.restore().json.items[0].reason, "failed");
+  assert.equal(s.restore({}, "--apply").code, 1);
+  assert.equal(s.status().restoredThisBoot, false);
+  assert.deepEqual(s.calls(), []);
+});
+
+test("delivery followed by shell failure remains retriable", (t) => {
+  const s = sandbox(t);
+  s.restore();
+  assert.equal(s.restore({ failure: true }, "--apply").code, 1);
+  assert.equal(s.status().restoredThisBoot, false);
+  assert.equal(s.restore({}, "--apply").code, 0);
+  assert.equal(s.status().restoredThisBoot, true);
+  assert.equal(s.calls().length, 2);
+});
+
+test("an unconfirmed delivery stays pending and is never typed twice", (t) => {
+  const s = sandbox(t);
+  s.restore();
+  assert.equal(s.restore({ pending: true }, "--apply").code, 1);
+  assert.equal(s.restore({}, "--apply").code, 1);
+  assert.equal(s.status().restoredThisBoot, false);
+  assert.equal(s.calls().length, 1);
+});
+
+test("old guessed IDs and unavailable, ambiguous or unmatched Codex titles are never launched", (t) => {
+  const s = sandbox(t, [{ ...pane, source: "codex-guess" }]);
+  assert.equal(s.restore().json.items[0].reason, "failed");
+  assert.equal(s.restore({}, "--apply").code, 1);
+  s.db().close();
+  for (const state of ["incompatible", "no match", "ambiguous"]) {
+    if (state === "no match") addThreads(s);
+    if (state === "ambiguous") {
+      const db = s.db();
+      db.exec("UPDATE threads SET name = 'Other task'");
+      db.close();
+    }
+    const fixture = { program: "codex", title: state === "ambiguous" ? "Other task" : "missing" };
+    assert.equal(s.run(fixture, "save").code, 0);
+    const saved = s.read("latest.json").panes[0];
+    assert.equal(saved.source, "codex-guess");
+    assert.deepEqual(saved.resume, ["codex", "resume"]);
+    const path = s.status().stateDir + "/latest.json";
+    assert.equal(s.restore({}, path, "--apply").code, 1);
+  }
+  assert.deepEqual(s.calls(), []);
+});
+
+test("actual argv boundaries preserve flags after spaces without interpreting prompt text", (t) => {
+  const s = sandbox(t);
+  addThreads(s);
+  const exact = ["codex", "--add-dir", "/tmp/Two Words", "--model", "m1", "--profile", "p1", "--sandbox", "read-only",
+    "resume", "--last", "explain --model sample please"];
+  assert.equal(s.run({ program: "codex", exact }, "save").code, 0);
+  assert.deepEqual(s.read("latest.json").panes[0].resume, [
+    "codex", "resume", current, "--model", "m1", "--profile", "p1", "--sandbox", "read-only",
+  ]);
+});
+
+test("timeout after a possible send reserves the target", (t) => {
+  const s = sandbox(t);
+  s.restore();
+  assert.equal(s.restore({ timeout: true }, "--apply").code, 1);
+  assert.equal(s.restore({}, "--apply").code, 1);
+  assert.equal(s.calls().length, 1);
+  assert.equal(s.status().restoredThisBoot, false);
+});
+
+test("exit 1 reserves an uncertain send until the user closes the inspected tab", (t) => {
+  const s = sandbox(t);
+  s.restore();
+  const failure = s.restore({ exitOne: true }, "--apply");
+  assert.equal(failure.code, 1);
+  assert.match(failure.json.items[0].detail, /close that tab/);
+  assert.equal(s.restore({}, "--apply").code, 1);
+  assert.equal(s.calls().length, 1);
+  assert.equal(s.restore({ closed: true }, "--apply").code, 0);
+  assert.equal(s.calls().at(-1)[4], newBlock);
+  assert.equal(s.status().restoredThisBoot, true);
+});
+
+test("a late startup failure invalidates the boot marker and permits retry", (t) => {
+  const s = sandbox(t);
+  s.restore();
+  assert.equal(s.restore({}, "--apply").code, 0);
+  const entry = Object.values(s.read("restore-record.json").panes)[0];
+  s.put("launch-" + entry.observed + ".result", "failed");
+  assert.equal(s.status().restoredThisBoot, false);
+  assert.equal(s.restore().json.items[0].action, "run");
+  assert.equal(s.restore({}, "--apply").code, 0);
+  assert.equal(s.calls().length, 2);
+  assert.equal(s.status().restoredThisBoot, true);
+});
+
+test("invalid DB IDs and options before a cross-directory startup ID cannot fool duplicate detection", (t) => {
+  const s = sandbox(t, [{ ...pane, blockId: lost, cwd: "/" }]);
+  addThreads(s);
+  const db = s.db();
+  db.exec("UPDATE threads SET id = NULL WHERE name = 'Current task'");
+  db.close();
+  const fixture = { program: "codex", exact: ["codex", "resume", "--model", "m", "-p", "p", current] };
+  assert.match(s.restore(fixture).json.items[0].detail, /running copy/);
+  assert.equal(s.restore(fixture, "--apply").code, 1);
+  assert.deepEqual(s.calls(), []);
 });

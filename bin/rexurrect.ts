@@ -30,14 +30,15 @@
  *   claude-file  No Rex record (Claude started before Rex's hook was installed): the
  *                conversation id from Claude's own ~/.claude/sessions/<pid>.json.
  *   codex-title  Codex pane title matched to a thread name in ~/.codex/state_5.sqlite.
- *   codex-guess  No title match; newest interactive Codex thread in the pane's folder.
+ *   codex-guess  No unique match. Never resumed automatically, including older guesses.
  *   continue     Antigravity: continues its most recent conversation.
  *   relaunch     Unknown program: runs the same command line again.
  */
 import { execFileSync } from "node:child_process";
 import { existsSync, linkSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, uptime } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 
 type ResumeSource = "rex" | "claude-file" | "codex-title" | "codex-guess" | "continue" | "relaunch" | "shell";
@@ -62,7 +63,8 @@ interface Checkpoint {
 }
 
 interface RexProcess {
-  foreground?: { pid: number; name: string; cwd?: string };
+  foreground?: { pid: number; name: string; cwd?: string; argv0?: string };
+  last_exit?: { exit_code: number } | null;
 }
 
 interface RexResumeRecord {
@@ -99,12 +101,18 @@ const KEEP_AT_LEAST = 50;
  * restore check this counter so an unanswered call never becomes an empty answer.
  */
 let rexFailures = 0;
+let deliveryUncertain = false;
 
 const rex = (...args: string[]): string => {
   try {
     // A stalled Rex server must not hang a save or the login restore.
     return execFileSync("rex", ["--autostart=false", ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: REX_CALL_TIMEOUT_MS });
-  } catch {
+  } catch (error) {
+    if (args[0] === "send") {
+      const failure = error as NodeJS.ErrnoException & { signal?: string; status?: number };
+      // A timeout, transport exit or killed client may have reached the server.
+      deliveryUncertain = failure.code === "ETIMEDOUT" || !!failure.signal || !!failure.status;
+    }
     rexFailures++;
     return "";
   }
@@ -131,10 +139,12 @@ const validReply = (args: string[], data: unknown): boolean => {
   switch (args.at(-2)) {
     case "process": {
       const fg = data.foreground;
+      if (fg == null && data.child == null && object(data.last_exit) && Number.isInteger(data.last_exit.exit_code)) return true;
       return object(fg) && nonempty(fg.name) && typeof fg.pid === "number" && Number.isSafeInteger(fg.pid) &&
         fg.pid > 0 && (fg.cwd == null || nonempty(fg.cwd));
     }
     case "title": return typeof data.title === "string";
+    case "input_mode": return typeof data.canonical === "boolean" && typeof data.echo === "boolean" && typeof data.signals === "boolean";
     case "pwd": return data.pwd === undefined || typeof data.pwd === "string";
     case "program_resume_records": return Array.isArray(data.records) &&
       data.records.every((r) => object(r) && (!r.chosen || (stringList(r.command) && (r.cwd == null || nonempty(r.cwd)))));
@@ -159,7 +169,20 @@ const rexJson = <T>(...args: string[]): T | undefined => {
 const callBlock = <T>(sessionId: string, blockId: string, method: string): T | undefined =>
   rexJson<T>("block", "call", "-s", sessionId, "-b", blockId, method, "{}");
 
-/** Full argv of a process, split on whitespace (good enough for agent flags). */
+/** Prefer Darwin's actual argument boundaries. ps cannot distinguish flags from prompt text. */
+const exactArgv = ({ pid, argv0 }: NonNullable<RexProcess["foreground"]>): string[] | undefined => {
+  if (!argv0) return undefined;
+  try {
+    const raw = execFileSync(join(dirname(process.argv[1]), "rexurrect-argv"), [String(pid), argv0], {
+      encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 2000,
+    });
+    if (raw.endsWith("\0") && raw.length > 1) return raw.slice(0, -1).split("\0");
+  } catch {
+    // A CLI-only install without Command Line Tools has no helper.
+  }
+  return undefined;
+};
+
 const processArgv = (pid: number): string[] => {
   try {
     return execFileSync("ps", ["-o", "args=", "-p", String(pid)], { encoding: "utf8" }).trim().split(/\s+/);
@@ -188,7 +211,8 @@ const codexFlags = (argv: string[]): string[] => {
       selector = false;
       continue;
     }
-    if (["--last", "--all", "--include-non-interactive", "--worktree"].includes(arg)) continue;
+    if (arg === "--last") { selector = false; continue; }
+    if (["--all", "--include-non-interactive", "--worktree"].includes(arg)) continue;
     // Don't persist arbitrary config, remote credentials, attachments or paths:
     // ps flattens argv, and these operands may contain spaces or private values.
     if (["-C", "--cd", "-i", "--image", "-c", "--config", "--add-dir", "--remote", "--remote-auth-token-env"].includes(arg.split("=")[0])) {
@@ -300,33 +324,13 @@ const codexMatches = (db: DatabaseSync | undefined, title: string, cwd: string):
   const name = codexThreadName(title);
   if (!db || !name) return [];
   try {
-    return db.prepare("select id from threads where name = ? and cwd = ? and archived = 0 order by updated_at_ms desc")
+    const rows = db.prepare("select id from threads where name = ? and cwd = ? and archived = 0 order by updated_at_ms desc")
       .all(name, cwd) as { id: string }[];
+    return rows.every(({ id }) => nonempty(id) && CONVERSATION_ID.test(id)) ? rows : [];
   } catch {
     // A locked or incompatible Codex DB must not block recovery of other programs.
     return [];
   }
-};
-
-/** Find the Codex thread a pane is showing: by name first, then newest in its folder. */
-const findCodexThread = (
-  db: DatabaseSync | undefined,
-  title: string,
-  cwd: string,
-): { id: string; source: "codex-title" | "codex-guess"; note?: string } | undefined => {
-  if (!db) return undefined;
-  const byName = codexMatches(db, title, cwd);
-  if (byName.length === 1) return { id: byName[0].id, source: "codex-title" };
-  if (byName.length > 1) {
-    return { id: byName[0].id, source: "codex-guess", note: `${byName.length} threads named "${codexThreadName(title)}"; took newest` };
-  }
-  const newest = db
-    .prepare(
-      "select id from threads where cwd = ? and archived = 0 and thread_source = 'user' order by updated_at_ms desc limit 1",
-    )
-    .get(cwd) as { id: string } | undefined;
-  if (!newest) return undefined;
-  return { id: newest.id, source: "codex-guess", note: "no title match; newest thread in this folder" };
 };
 
 const VERSION_NAMED = /^\d+\.\d+/;
@@ -345,16 +349,17 @@ const programName = (foreground: RexProcess["foreground"]): string => {
 const describePane = (
   base: Omit<PaneRecord, "cwd" | "program" | "title" | "resume" | "source">,
   codexDb: DatabaseSync | undefined,
-): PaneRecord => {
+): PaneRecord | undefined => {
   const { sessionId, blockId } = base;
   const foreground = callBlock<RexProcess>(sessionId, blockId, "process")?.foreground;
+  if (!foreground) return undefined; // Exited --keep-open tab, or a failure counted by rexJson.
   const pwd = callBlock<{ pwd?: string }>(sessionId, blockId, "pwd")?.pwd ?? homedir();
   const title = callBlock<{ title?: string }>(sessionId, blockId, "title")?.title ?? "";
   const program = programName(foreground);
   const cwd = foreground?.cwd ?? pwd;
   const pane = { ...base, cwd, program, title };
 
-  if (!foreground || SHELLS.has(program)) return { ...pane, program: "shell", resume: null, source: "shell" };
+  if (SHELLS.has(program)) return { ...pane, program: "shell", resume: null, source: "shell" };
 
   const records = callBlock<{ records?: RexResumeRecord[] }>(sessionId, blockId, "program_resume_records")?.records ?? [];
   const chosen = records.find((record) => record.chosen);
@@ -365,17 +370,21 @@ const describePane = (
     return { ...pane, cwd: resumeCwd, resume: command, source: "rex", note: dropped ? "initial prompt dropped" : undefined };
   }
 
+  if (program === "codex") {
+    const matches = codexMatches(codexDb, title, cwd);
+    const argv = exactArgv(foreground);
+    const flags = argv ? codexFlags(argv) : [];
+    if (matches.length === 1) {
+      return { ...pane, resume: ["codex", "resume", matches[0].id, ...flags], source: "codex-title",
+        note: argv ? undefined : "Could not read launch options" };
+    }
+    return { ...pane, resume: ["codex", "resume", ...flags], source: "codex-guess",
+      note: "No unique Codex thread match. Select the conversation manually." };
+  }
   const argv = processArgv(foreground.pid);
   if (program === "claude") {
     const found = claudeResumeFromFile(foreground.pid, argv);
     if (found) return { ...pane, cwd: found.cwd ?? cwd, resume: found.command, source: "claude-file", note: "no Rex record; id from Claude's session file" };
-  }
-  if (program === "codex") {
-    const thread = findCodexThread(codexDb, title, cwd);
-    if (thread) {
-      return { ...pane, resume: ["codex", "resume", thread.id, ...codexFlags(argv)], source: thread.source, note: thread.note };
-    }
-    return { ...pane, resume: ["codex", "resume", ...codexFlags(argv)], source: "codex-guess", note: "no thread found; opens the picker" };
   }
   if (program === "agy") {
     return { ...pane, resume: ["agy", ...flagsOf(argv), "--continue"], source: "continue", note: "most recent Antigravity conversation" };
@@ -427,18 +436,14 @@ const save = (): void => {
     for (const block of blocks) {
       if (!block.flavor.endsWith("terminal.shell")) continue;
       if (isExcluded(excludeRules, session.label, block.block_id)) continue;
-      panes.push(
-        describePane(
-          {
-            sessionId: session.session_id,
-            sessionLabel: session.label,
-            windowId: block.window_id,
-            windowLabel: windowLabels.get(block.window_id) ?? "",
-            blockId: block.block_id,
-          },
-          codexDb,
-        ),
-      );
+      const pane = describePane({
+        sessionId: session.session_id,
+        sessionLabel: session.label,
+        windowId: block.window_id,
+        windowLabel: windowLabels.get(block.window_id) ?? "",
+        blockId: block.block_id,
+      }, codexDb);
+      if (pane) panes.push(pane);
     }
   }
   codexDb?.close();
@@ -484,6 +489,13 @@ const listCheckpoints = (): string[] =>
 
 const pruneCheckpoints = (): void => {
   const cutoff = Date.now() - PRUNE_AFTER_MS;
+  for (const name of readdirSync(STATE_DIR)) {
+    if (!/^launch-[a-f0-9-]{36}\.result$/.test(name)) continue;
+    const file = join(STATE_DIR, name);
+    try {
+      if (statSync(file).mtimeMs < cutoff) unlinkSync(file);
+    } catch { /* Another save may already have pruned it. */ }
+  }
   for (const file of listCheckpoints().slice(KEEP_AT_LEAST)) {
     if (statSync(file).mtimeMs < cutoff) unlinkSync(file);
   }
@@ -525,7 +537,8 @@ const markerBootSeconds = (text: string): number | undefined => {
 
 const restoredThisBoot = (): boolean => {
   try {
-    return isThisBoot(markerBootSeconds(readFileSync(AUTORESTORE_MARKER, "utf8")));
+    return isThisBoot(markerBootSeconds(readFileSync(AUTORESTORE_MARKER, "utf8"))) &&
+      !Object.values(loadRestoreRecord().panes).some(startupFailed);
   } catch {
     return false;
   }
@@ -730,7 +743,7 @@ const RESTORE_RECORD = join(STATE_DIR, "restore-record.json");
 
 interface RestoreRecord {
   boot: number;
-  panes: Record<string, { sessionId: string; blockId: string; at: string }>;
+  panes: Record<string, { sessionId: string; blockId: string; at: string; pending?: string; observed?: string }>;
 }
 
 const loadRestoreRecord = (): RestoreRecord => {
@@ -851,7 +864,13 @@ const conversationId = (command: string[]): string | undefined => {
     if (inline && CONVERSATION_ID.test(inline)) return inline.toLowerCase();
     if (!["--resume", "-r", "resume", "--session-id"].includes(arg)) continue;
     // The id is the next argument that isn't a flag; flags may come first (codex resume --x <id>).
-    for (const next of command.slice(index + 1, index + 5)) {
+    for (let j = index + 1; j < command.length; j++) {
+      const next = command[j];
+      if (arg === "resume" && (CODEX_VALUE_FLAGS.has(next) ||
+          ["-C", "--cd", "-i", "--image", "-c", "--config", "--add-dir", "--remote", "--remote-auth-token-env"].includes(next))) {
+        j++;
+        continue;
+      }
       if (CONVERSATION_ID.test(next)) return next.toLowerCase();
       if (!next.startsWith("-")) break;
     }
@@ -909,7 +928,7 @@ const runningConversations = (sessionIds: string[]): OpenConversations | undefin
           else {
             // A launch ID can outlive a thread switch or a change of working
             // directory. Guard against duplicates without remembering it as seen.
-            const startup = conversationId(processArgv(foreground.pid));
+            const startup = conversationId(exactArgv(foreground) ?? processArgv(foreground.pid));
             if (startup) uncertainCodexIds.add(startup);
             uncertainCodexDirs.add(cwd ?? "");
           }
@@ -931,13 +950,24 @@ const NO_ANSWER = "Rex did not answer; not resumed (try Resume again)";
 const EXCLUDED = "excluded in ~/.config/rexurrect/exclude";
 
 const IDLE = Symbol("verified shell");
-const foregroundOf = (sessionId: string, blockId: string): string | typeof IDLE | undefined => {
+const EXITED = Symbol("exited terminal");
+const foregroundOf = (sessionId: string, blockId: string): string | typeof IDLE | typeof EXITED | undefined => {
   const failuresBefore = rexFailures;
-  const foreground = callBlock<RexProcess>(sessionId, blockId, "process")?.foreground;
+  const info = callBlock<RexProcess>(sessionId, blockId, "process");
   if (rexFailures !== failuresBefore) return undefined;
+  const foreground = info?.foreground;
+  if (!foreground && info?.last_exit) return EXITED;
   if (!foreground) return undefined;
   if (foreground.name === "login") return "login";
-  return SHELLS.has(foreground.name) ? IDLE : programName(foreground);
+  if (!SHELLS.has(foreground.name)) return programName(foreground);
+  // A script or a shell waiting in 'read' is not a prompt. Require a plain
+  // interactive shell invocation and a terminal in line-editor mode.
+  const [exe, ...args] = processArgv(foreground.pid);
+  if (!exe || exe.split("/").pop()?.replace(/^-/, "") !== foreground.name.replace(/^-/, "") ||
+      !args.every((arg) => /^-[il]+$/.test(arg))) return "shell command";
+  const mode = callBlock<{ canonical: boolean; echo: boolean }>(sessionId, blockId, "input_mode");
+  if (!mode) return undefined;
+  return !mode.canonical && !mode.echo ? IDLE : "shell reading input";
 };
 
 /**
@@ -986,8 +1016,9 @@ const resolveTarget = (
       if (!original.flavor.endsWith("terminal.shell")) return { skip: "not a shell pane", reason: "failed" };
       const running = foregroundOf(sessionId, pane.blockId);
       if (running === undefined || running === "login") return { skip: NO_ANSWER, reason: "failed" };
-      if (running !== IDLE) return { skip: running === pane.program ? `already running ${pane.program}` : `busy running ${running}` };
-      return { sessionId, blockId: pane.blockId, created: "" };
+      if (running === IDLE) return { sessionId, blockId: pane.blockId, created: "" };
+      if (running !== EXITED) return { skip: running === pane.program ? `already running ${pane.program}` : `busy running ${running}` };
+      // A completed --keep-open target cannot take input. Treat it as missing.
     }
     if (!mayCreate) return { skip: CLOSED_SINCE_BOOT, reason: "closed" };
     const reusable = idleTabWithLabel(sessionId, pane.windowLabel, taken);
@@ -1147,7 +1178,8 @@ const openSinceBoot = (record: RestoreRecord, checkpoint: Checkpoint, file: stri
   }
   for (const pane of checkpoint.panes) {
     const key = paneKey(pane);
-    if (key && record.panes[recordKey(checkpoint, pane)]) seen.add(key);
+    const entry = record.panes[recordKey(checkpoint, pane)];
+    if (key && entry && !entry.pending && !startupFailed(entry)) seen.add(key);
   }
   return seen;
 };
@@ -1182,6 +1214,45 @@ const earlierTabOpen = (earlier: { sessionId: string; blockId: string }, liveSes
   if (!blocks || rexFailures !== failuresBefore) return undefined;
   return blocks.some((block) => block.block_id === earlier.blockId);
 };
+
+/** Rex confirms delivery, not execution. Short commands report the shell
+ * result. Long-running programs must take the foreground and stay there.
+ * An uncertain delivery reserves the tab until we can confirm its outcome. */
+const receiptPath = (id: string): string => join(STATE_DIR, `launch-${id}.result`);
+// A foreground application can still reject its options during startup.
+// A later exit after established use is not a request to open it again.
+const startupFailed = (entry: RestoreRecord["panes"][string]): boolean => {
+  if (!entry.observed || !CONVERSATION_ID.test(entry.observed)) return false;
+  try {
+    const file = receiptPath(entry.observed);
+    return readFileSync(file, "utf8") === "failed" && statSync(file).mtimeMs - Date.parse(entry.at) <= 30_000;
+  } catch { return false; }
+};
+
+const launchStatus = (entry: RestoreRecord["panes"][string], pane: PaneRecord, wait: boolean): "ok" | "failed" | "pending" => {
+  if (!entry.pending) return startupFailed(entry) ? "failed" : "ok";
+  if (!CONVERSATION_ID.test(entry.pending)) return "pending";
+  let previousPid: number | undefined;
+  let stable = 0;
+  for (let attempt = 0; attempt <= (wait ? 16 : 4); attempt++) {
+    if (attempt) sleepMs(150);
+    try {
+      const result = readFileSync(receiptPath(entry.pending), "utf8");
+      if (result === "ok" || result === "failed") return result;
+    } catch { /* The program may still be starting. */ }
+    const fg = callBlock<RexProcess>(entry.sessionId, entry.blockId, "process")?.foreground;
+    if (fg && !SHELLS.has(fg.name) && programName(fg) === pane.program) {
+      stable = previousPid === fg.pid ? stable + 1 : 0;
+      if (stable >= 4) return "ok";
+      previousPid = fg.pid;
+    } else previousPid = undefined;
+  }
+  return "pending";
+};
+
+const UNCONFIRMED = "Launch unconfirmed. Check the tab. If nothing started, close that tab and refresh to retry.";
+const SHELL_FAILED = "The shell reported a failed launch. Check the directory and command, then retry.";
+
 const restoreUnlocked = (file: string, apply: boolean, reopenClosed: boolean): RestoreResult => {
   const checkpoint = loadCheckpoint(file);
   const listSessions = () => rexJson<{ sessions: { session_id: string; label: string }[] }>("ls", "--json")?.sessions;
@@ -1215,7 +1286,8 @@ const restoreUnlocked = (file: string, apply: boolean, reopenClosed: boolean): R
 
   for (const pane of checkpoint.panes) {
     if (!pane.resume) continue;
-    const command = `cd ${shellQuote(pane.cwd)} && ${pane.resume.map(shellQuote).join(" ")}`;
+    const unresolved = pane.source === "codex-guess";
+    const command = unresolved ? "codex resume" : `cd ${shellQuote(pane.cwd)} && ${pane.resume.map(shellQuote).join(" ")}`;
     const base = { sessionLabel: pane.sessionLabel, windowLabel: pane.windowLabel, program: pane.program, source: pane.source, command, note: pane.note };
     if (isExcluded(excludeRules, pane.sessionLabel, pane.blockId)) {
       items.push({ ...base, action: "skip", detail: EXCLUDED });
@@ -1223,6 +1295,11 @@ const restoreUnlocked = (file: string, apply: boolean, reopenClosed: boolean): R
     }
     if (pane.blockId === ownBlock) {
       items.push({ ...base, action: "skip", detail: "this pane is running rexurrect; run the command yourself" });
+      continue;
+    }
+    if (unresolved) {
+      items.push({ ...base, action: "skip", reason: "failed", note: undefined,
+        detail: "No verified Codex thread. Select the conversation manually." });
       continue;
     }
     const id = conversationId(pane.resume);
@@ -1235,18 +1312,40 @@ const restoreUnlocked = (file: string, apply: boolean, reopenClosed: boolean): R
       items.push({ ...base, action: "skip", reason: "failed", detail: "Could not rule out a running copy of this Codex thread. Refresh before resuming." });
       continue;
     }
-    const earlier = record.panes[recordKey(checkpoint, pane)];
+    const key = recordKey(checkpoint, pane);
+    const earlier = record.panes[key];
     const stillOpen = earlier ? earlierTabOpen(earlier, liveSessions) : false;
     if (stillOpen === undefined) {
       items.push({ ...base, action: "skip", reason: "failed", detail: NO_ANSWER });
       continue;
     }
     if (stillOpen) {
-      items.push({ ...base, action: "skip", detail: `already resumed at ${earlier.at.slice(11, 16)} UTC; if it didn't start, run the command in that tab` });
-      continue;
+      const status = launchStatus(earlier, pane, false);
+      if (status === "pending") {
+        items.push({ ...base, action: "skip", reason: "failed", detail: UNCONFIRMED });
+        continue;
+      }
+      if (status === "ok") {
+        if (apply && earlier.pending) {
+          earlier.observed = earlier.pending;
+          delete earlier.pending;
+          saveRestoreRecord(record);
+        }
+        items.push({ ...base, action: "skip", detail: `already resumed at ${earlier.at.slice(11, 16)} UTC` });
+        continue;
+      }
+      taken.delete(earlier.blockId);
     }
     // Its tab was open at some point since the reboot and is gone now: the user closed it.
     const mayCreate = reopenClosed || ![paneKey(pane), seenKey(pane)].some((key) => key && openSinceTheBoot.has(key));
+    if (mayCreate) {
+      try {
+        if (!statSync(pane.cwd).isDirectory()) throw new Error();
+      } catch {
+        items.push({ ...base, action: "skip", reason: "failed", detail: "Working directory unavailable. Restore it and retry." });
+        continue;
+      }
+    }
     const target = resolveTarget(pane, liveSessions, apply, taken, mayCreate, excludeRules);
     if ("skip" in target) {
       items.push({ ...base, action: "skip", detail: target.skip, reason: target.reason });
@@ -1256,7 +1355,7 @@ const restoreUnlocked = (file: string, apply: boolean, reopenClosed: boolean): R
       // A brand-new Mac terminal starts with login before its shell is ready.
       const isNew = target.created === "new tab" || target.created === "new session";
       let running = foregroundOf(target.sessionId, target.blockId);
-      for (let tries = 0; isNew && (running === "login" || running === undefined) && tries < 10; tries++) {
+      for (let tries = 0; isNew && (running === "login" || running === undefined || running === "shell reading input") && tries < 10; tries++) {
         sleepMs(200);
         running = foregroundOf(target.sessionId, target.blockId);
       }
@@ -1272,17 +1371,37 @@ const restoreUnlocked = (file: string, apply: boolean, reopenClosed: boolean): R
       }
       if (running === IDLE) running = foregroundOf(target.sessionId, target.blockId);
       if (running !== IDLE) {
-        items.push({ ...base, action: "skip", reason: "failed", detail: running === undefined ? NO_ANSWER : `busy running ${running}` });
+        items.push({ ...base, action: "skip", reason: "failed", detail: running === undefined || running === EXITED ? NO_ANSWER : `busy running ${running}` });
         continue;
       }
       const failuresBefore = rexFailures;
       // One terminal write prevents a failed second call leaving a half-sent command for a retry.
-      rex("send", "-s", target.sessionId, "-b", target.blockId, command + "\r");
+      const pending = randomUUID();
+      const path = shellQuote(receiptPath(pending));
+      const delivery = { sessionId: target.sessionId, blockId: target.blockId, at: new Date().toISOString(), pending };
+      deliveryUncertain = false;
+      rex("send", "-s", target.sessionId, "-b", target.blockId, `${command} && printf ok > ${path} || printf failed > ${path}\r`);
       if (rexFailures !== failuresBefore) {
-        items.push({ ...base, action: "skip", reason: "failed", detail: "Rex did not confirm the command. Check the tab before retrying." });
+        if (deliveryUncertain) {
+          record.panes[key] = delivery;
+          saveRestoreRecord(record);
+          taken.add(target.blockId);
+          if (id) openConversations.ids.add(id);
+        }
+        items.push({ ...base, action: "skip", reason: "failed", detail: deliveryUncertain ? UNCONFIRMED : "Could not start Rex CLI. Check the installation and retry." });
         continue;
       }
-      record.panes[recordKey(checkpoint, pane)] = { sessionId: target.sessionId, blockId: target.blockId, at: new Date().toISOString() };
+      record.panes[key] = delivery;
+      saveRestoreRecord(record);
+      taken.add(target.blockId);
+      const outcome = launchStatus(record.panes[key], pane, true);
+      if (outcome !== "ok") {
+        if (outcome === "pending" && id) openConversations.ids.add(id);
+        items.push({ ...base, action: "skip", reason: "failed", detail: outcome === "failed" ? SHELL_FAILED : UNCONFIRMED });
+        continue;
+      }
+      record.panes[key].observed = pending;
+      delete record.panes[key].pending;
       saveRestoreRecord(record);
     }
     taken.add(target.blockId);
