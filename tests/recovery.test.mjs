@@ -42,7 +42,7 @@ function sandbox(t, panes = [pane]) {
   const restore = (fixture = {}, ...args) => run(fixture, "restore", "--json", ...args);
   const status = () => run({}, "status", "--json").json;
   const db = () => new DatabaseSync(join(home, ".codex/state_5.sqlite"));
-  return { put, read, calls, exclude, restore, run, status, db };
+  return { home, state, put, read, calls, exclude, restore, run, status, db };
 }
 
 function addThreads(s) {
@@ -386,6 +386,183 @@ test("Homebrew Antigravity CLI uses the stable launcher and one conversation sel
 test("an inline short Antigravity selector prevents duplicate restore", (t) => {
   const s = sandbox(t, [{ ...pane, blockId: lost, program: "antigravity", source: "continue", resume: ["agy", "-r=" + current] }]);
   const fixture = { program: "antigravity", argv: "antigravity --conversation " + current };
+  assert.match(s.restore(fixture).json.items[0].detail, /already open/);
+  assert.equal(s.restore(fixture, "--apply").code, 0);
+  assert.deepEqual(s.calls(), []);
+});
+
+test("a pending send reserves the original pane and conversation across checkpoints", (t) => {
+  const s = sandbox(t);
+  s.restore();
+  assert.equal(s.restore({ timeout: true }, "--apply").code, 1);
+  const other = join(s.state, "other.json");
+  for (const second of [pane, { ...pane, blockId: lost }, { ...pane, resume: ["codex", "resume", previous] }]) {
+    s.put("other.json", { savedAt: "2000-01-01T00:01:00.000Z", panes: [second] });
+    assert.match(s.restore({}, other).json.items[0].detail, /unconfirmed/);
+    assert.equal(s.restore({}, other, "--apply").code, 1);
+  }
+  assert.equal(s.calls().length, 1);
+});
+
+test("title matching preserves punctuation after the Codex spinner", (t) => {
+  const s = sandbox(t);
+  addThreads(s);
+  const db = s.db();
+  db.prepare("UPDATE threads SET name = ? WHERE id = ?").run("#123 Fix", current);
+  db.prepare("UPDATE threads SET name = ? WHERE id = ?").run("123 Fix", previous);
+  db.close();
+  for (const prefix of ["", "⠕ ", "[ ! ] Action Required | "]) {
+    const fixture = { program: "codex", title: prefix + "#123 Fix | work" };
+    assert.match(s.restore(fixture).json.items[0].detail, /already open/);
+    assert.equal(s.run(fixture, "save").code, 0);
+    assert.equal(s.read("latest.json").panes[0].resume[2], current);
+  }
+});
+
+test("verified Codex upgrades an otherwise identical guessed snapshot", (t) => {
+  const s = sandbox(t);
+  addThreads(s);
+  s.put("latest.json", { savedAt: new Date(Date.now() - 5000).toISOString(), panes: [{ ...pane, source: "codex-guess" }] });
+  assert.equal(s.run({ program: "codex" }, "save").code, 0);
+  assert.equal(s.read("latest.json").panes[0].source, "codex-title");
+});
+
+function claudeFile(s, procStart) {
+  const dir = join(s.home, ".claude/sessions");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "60001.json"), JSON.stringify({ sessionId: current, cwd: "/tmp", procStart }));
+}
+
+test("missing or stale Claude files never replay prompts or resume an unrelated session", (t) => {
+  const s = sandbox(t);
+  const fixture = { program: "claude", exact: ["claude", "initial prompt"] };
+  for (const start of [null, "different", undefined]) {
+    if (start !== null) claudeFile(s, start);
+    assert.equal(s.run(fixture, "save").code, 0);
+    const saved = s.read("latest.json").panes[0];
+    assert.equal(saved.source, "claude-unverified");
+    assert.deepEqual(saved.resume, ["claude", "--resume"]);
+    const file = join(s.state, "latest.json");
+    assert.equal(s.restore({}, file).json.items[0].reason, "failed");
+    assert.equal(s.restore({}, file, "--apply").code, 1);
+  }
+  s.put("legacy.json", { savedAt, panes: [{ ...pane, program: "claude", source: "relaunch", resume: fixture.exact }] });
+  const legacy = s.restore({}, join(s.state, "legacy.json"), "--apply");
+  assert.equal(legacy.code, 1);
+  assert.doesNotMatch(JSON.stringify(legacy.json), /initial prompt/);
+  assert.deepEqual(s.calls(), []);
+});
+
+test("Claude fallback preserves option boundaries or omits them without the helper", (t) => {
+  const s = sandbox(t);
+  claudeFile(s, "start");
+  const options = ["--add-dir", "/tmp/Client A", "--model", "opus"];
+  const exact = ["claude", ...options, "--", "--prompt text"];
+  for (const noHelper of [false, true]) {
+    assert.equal(s.run({ program: "claude", exact, noHelper }, "save").code, 0);
+    assert.deepEqual(s.read("latest.json").panes[0].resume, ["claude", "--resume", current, ...noHelper ? [] : options]);
+  }
+});
+
+test("retry a failed replacement after the app previously saw it open", (t) => {
+  const s = sandbox(t, [{ ...pane, blockId: lost }]);
+  addThreads(s);
+  s.restore();
+  assert.equal(s.restore({}, "--apply").code, 0);
+  const entry = Object.values(s.read("restore-record.json").panes)[0];
+  assert.match(s.restore({ program: "codex" }).json.items[0].detail, /already open/);
+  s.put("launch-" + entry.observed + ".result", "failed");
+  assert.equal(s.restore().json.items[0].action, "run");
+  assert.equal(s.restore({}, "--apply").code, 0);
+  assert.deepEqual(s.calls().map(args => args[4]), [blockId, blockId]);
+});
+
+test("after an interrupted save compare against the newest dated snapshot", (t) => {
+  const s = sandbox(t);
+  addThreads(s);
+  const older = new Date(Date.now() - 60000).toISOString();
+  const newer = new Date(Date.now() - 30000).toISOString();
+  const file = "checkpoint-" + newer.replace(/[:.]/g, "-") + ".json";
+  s.put("latest.json", { savedAt: older, panes: [pane] });
+  s.put(file, { savedAt: newer, panes: [pane, { ...pane, blockId: lost, windowLabel: "Temp", resume: ["codex", "resume", previous] }] });
+  assert.equal(s.run({ program: "codex" }, "save").code, 0);
+  const nextBoot = s.restore({ boot: Math.floor(Date.now() / 1000) + 120 });
+  assert.deepEqual(nextBoot.json.items.map(i => i.windowLabel), ["Tab"]);
+  const clean = s.read("latest.json");
+  s.put("latest.json", "{");
+  assert.equal(s.run({ program: "codex" }, "save").code, 0);
+  assert.deepEqual(s.read("latest.json"), clean);
+});
+
+test("a stale Claude file does not suppress a missing conversation during restore", (t) => {
+  const s = sandbox(t, [{ ...pane, program: "claude", source: "claude-file", blockId: lost, resume: ["claude", "--resume", current] }]);
+  for (const [program, start] of [["vim", "start"], ["claude", undefined], ["claude", "stale"]]) {
+    claudeFile(s, start);
+    assert.equal(s.restore({ program }).json.items[0].action, "run");
+    assert.deepEqual(s.read("open-since-boot.json").keys, []);
+  }
+  claudeFile(s, "start");
+  assert.match(s.restore({ program: "claude" }).json.items[0].detail, /already open/);
+});
+
+test("retrying an earlier failure cannot free a tab another snapshot has reserved", (t) => {
+  const s = sandbox(t, [{ ...pane, blockId: lost }]);
+  s.restore();
+  assert.equal(s.restore({ failure: true }, "--apply").code, 1);
+  s.put("other.json", { savedAt: "2000-01-01T00:01:00.000Z", panes: [{ ...pane, resume: ["codex", "resume", previous] }] });
+  const file = join(s.state, "other.json");
+  s.restore({}, file);
+  assert.equal(s.restore({ timeout: true }, file, "--apply").code, 1);
+  assert.match(s.restore({}, "--apply").json.items[0].detail, /unconfirmed/);
+  assert.equal(s.calls().length, 2);
+});
+
+test("Rex Claude records strip prompts after -- on save and on legacy restore", (t) => {
+  const s = sandbox(t);
+  for (const exe of ["claude", "/opt/homebrew/bin/claude"]) {
+    const command = [exe, "--resume", current, "--", "--prompt text"];
+    const records = [{ chosen: true, command }];
+    assert.equal(s.run({ program: "claude", records }, "save").code, 0);
+    assert.deepEqual(s.read("latest.json").panes[0].resume, command.slice(0, 3));
+    for (const source of ["rex", "claude-file"]) {
+      s.put("old.json", { savedAt, panes: [{ ...pane, program: "claude", source, resume: command }] });
+      const plan = s.restore({}, join(s.state, "old.json"));
+      assert.equal(plan.json.items[0].command, "cd /tmp && " + command.slice(0, 3).join(" "));
+    }
+  }
+});
+
+test("version-named Claude with spaces in its path never falls back to prompt replay", (t) => {
+  const s = sandbox(t);
+  const argv0 = "/tmp/Client A/claude";
+  const fixture = { program: "2.1.346", argv0, exact: [argv0, "original prompt"] };
+  assert.equal(s.run(fixture, "save").code, 0);
+  assert.equal(s.read("latest.json").panes[0].source, "claude-unverified");
+  claudeFile(s, "start");
+  assert.equal(s.run(fixture, "save").code, 0);
+  assert.deepEqual(s.read("latest.json").panes[0].resume, [argv0, "--resume", current]);
+});
+
+test("legacy pending sends protect the conversation even when the saved block changed", (t) => {
+  const s = sandbox(t);
+  s.put("restore-record.json", { boot, panes: { [savedAt + "#" + blockId]: { sessionId, blockId, at: savedAt, pending: previous } } });
+  const file = join(s.state, "other.json");
+  const second = { savedAt: "2000-01-01T00:01:00.000Z", panes: [{ ...pane, blockId: lost }] };
+  s.put("other.json", second);
+  assert.match(s.restore({}, file).json.items[0].detail, /unconfirmed/);
+  assert.equal(s.restore({}, file, "--apply").code, 1);
+  second.panes[0].resume = ["codex", "resume", previous];
+  s.put("other.json", second);
+  assert.equal(s.restore({}, file).json.items[0].action, "run");
+  s.put(dated, "{");
+  assert.equal(s.restore({}, file, "--apply").code, 1);
+  assert.deepEqual(s.calls(), []);
+});
+
+test("Rex chosen Claude ID prevents a duplicate when the session file is unverifiable", (t) => {
+  const s = sandbox(t, [{ ...pane, program: "claude", source: "rex", blockId: lost, resume: ["claude", "--resume", current] }]);
+  claudeFile(s, undefined);
+  const fixture = { program: "claude", records: [{ chosen: true, command: ["claude", "--resume", current] }] };
   assert.match(s.restore(fixture).json.items[0].detail, /already open/);
   assert.equal(s.restore(fixture, "--apply").code, 0);
   assert.deepEqual(s.calls(), []);

@@ -22,9 +22,9 @@ for arg in "$@"; do
   esac
 done
 
-node_version=$(PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" node -v 2>/dev/null || echo none)
-if [[ $node_version == v22.[0-5].* || ( $node_version != v2[2-9].* && $node_version != v[3-9][0-9].* ) ]]; then
-  echo "rexurrect needs Node 22.6+ (type stripping and node:sqlite). Found: $node_version" >&2
+# Test the actual launchd runner and imports, without relying on a login PATH.
+if ! "$repo/bin/rexurrect-run" --check-runtime; then
+  echo "Rexurrect needs Node 22.6+ available to background jobs via ~/.local/bin, nvm, Homebrew or Volta." >&2
   exit 1
 fi
 

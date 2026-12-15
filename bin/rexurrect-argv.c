@@ -30,7 +30,7 @@ int main(int argc, char **argv) {
     if ((size_t)(stop - first) <= strlen(argv[2]) || strcmp(argv[2], first)) return 1;
     const char *name = strrchr(argv[2], '/');
     name = name ? name + 1 : argv[2];
-    if (strcmp(name, "codex") && strcmp(name, "agy") && strcmp(name, "antigravity")) return 1;
+    if (strcmp(name, "claude") && strcmp(name, "codex") && strcmp(name, "agy") && strcmp(name, "antigravity")) return 1;
     for (int i = 0; i < count; i++) {
         const char *nul = memchr(p, 0, (size_t)(stop - p));
         if (!nul) return 1;

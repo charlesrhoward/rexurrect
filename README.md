@@ -28,7 +28,7 @@ Nothing was sent. Add --apply to run these.
 - **Restores the right checkpoint.** It restores the last checkpoint saved *before* the reboot, so an auto-save of your empty shells after boot can't overwrite it.
 - **Resumes each conversation, not just the program.**
   - Claude and Kimi: Rex's own resume record, minus the original prompt, so the agent isn't sent it twice.
-    A Claude started before Rex's hook was installed has no record; its conversation id comes from Claude's own session file instead.
+    A Claude started before Rex's hook was installed has no record; its conversation ID comes from Claude's own session file if the process start time matches. Otherwise select the conversation manually. Rexurrect also skips older Claude relaunch commands that could repeat a prompt.
   - Codex uses the pane title and working directory to look up the current thread in `~/.codex/state_5.sqlite`. If there is no unique match, choose the conversation manually. Rexurrect also skips guesses from older checkpoints. It keeps supported model, profile, sandbox and approval options and omits prompts, attachments, arbitrary config overrides and remote connection details.
   - Antigravity: `--continue`.
   - Anything else is relaunched with its original command line.
@@ -85,9 +85,9 @@ Checkpoints are kept in `~/.local/state/rexurrect/`. Anything older than 14 days
 
 Restore skips shell scripts, shells reading line input and finished tabs. Before sending a command it checks the directory, shell invocation, terminal mode and current exclusions. After delivery it checks for a successful shell exit or a stable foreground process. An error reported by the shell within the first 30 seconds also makes an observed launch eligible for retry.
 
-If delivery is uncertain, inspect the tab before retrying. If the program never started, close that tab and use **Refresh** and **Resume** in the app, or repeat the CLI command. Until then the tab stays reserved to prevent a duplicate. A failed launch with a confirmed error can be retried directly.
+If delivery is uncertain, inspect the tab before retrying. Switching checkpoints does not release a pending command's reservation. If the program never started, close that tab and use **Refresh** and **Resume** in the app, or repeat the CLI command. Until then the tab stays reserved to prevent a duplicate. A failed launch with a confirmed error can be retried directly.
 
-Automatic selection skips damaged snapshots and prefers the newest readable checkpoint from before boot. A good `latest.json` can repair its damaged dated copy. Each save replaces both files atomically, one file at a time. Naming a specific damaged file returns an error.
+Automatic selection skips damaged snapshots and prefers the newest readable checkpoint from before boot. A good `latest.json` can repair its damaged dated copy. If a save was interrupted before updating `latest.json`, the next save checks the newest readable dated copy too. Each save replaces both files atomically, one file at a time. Naming a specific damaged file returns an error.
 
 ## Development
 
@@ -97,7 +97,7 @@ The menu bar uses a 36 × 36 PNG to avoid macOS rendering errors with the SVG ma
 
 ## How it works
 
-Node runs the TypeScript CLI directly. The installer compiles a small macOS helper to preserve Codex argument boundaries, including paths with spaces. A CLI-only installation without Command Line Tools omits Codex options. The CLI asks Rex about each pane and always passes `--autostart=false`, so a scheduled save cannot start a Rex server on its own. Rexurrect.app is one SwiftUI file with a small build script.
+Node runs the TypeScript CLI directly. The installer compiles a small macOS helper to preserve argument boundaries, including paths with spaces. A CLI-only installation without Command Line Tools omits Codex options and optional flags from Claude session-file recovery. The installer checks that the scheduled launcher can load the CLI with its own Node search path. The CLI asks Rex about each pane and always passes `--autostart=false`, so a scheduled save cannot start a Rex server on its own. Rexurrect.app is one SwiftUI file with a small build script.
 
 Rexurrect is not affiliated with Rex or Superlogical.
 

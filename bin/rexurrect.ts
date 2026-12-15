@@ -41,7 +41,7 @@ import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 
-type ResumeSource = "rex" | "claude-file" | "codex-title" | "codex-guess" | "continue" | "relaunch" | "shell";
+type ResumeSource = "rex" | "claude-file" | "claude-unverified" | "codex-title" | "codex-guess" | "continue" | "relaunch" | "shell";
 
 interface PaneRecord {
   sessionId: string;
@@ -85,7 +85,7 @@ const LATEST = join(STATE_DIR, "latest.json");
 const CODEX_DB = join(homedir(), ".codex/state_5.sqlite");
 const CLAUDE_SESSIONS_DIR = join(homedir(), ".claude/sessions");
 const SHELLS = new Set(["zsh", "bash", "sh", "fish", "login", "-zsh", "-bash"]);
-const SPINNER_PREFIX = /^[^\p{L}\p{N}]+/u;
+const SPINNER_PREFIX = /^[\u2800-\u28ff] /u;
 
 const CHECKPOINT_FILE = /^checkpoint-.*\.json$/;
 const PRUNE_AFTER_MS = 14 * 24 * 60 * 60 * 1000;
@@ -264,6 +264,7 @@ const withoutClaudePrompt = (command: string[]): { command: string[]; dropped: b
   let dropped = false;
   for (let index = 0; index < args.length; index++) {
     const arg = args[index];
+    if (arg === "--" || arg === "-") { dropped = true; break; }
     if (arg.startsWith("-")) {
       kept.push(arg);
       // A bare `--resume` (the picker) takes no value: never swallow the next flag.
@@ -294,14 +295,13 @@ const claudeFlagsWithoutResume = (args: string[]): string[] => {
 };
 
 /**
- * The program and its flags up to the initial prompt. `ps` splits the prompt into
- * words, so a "-" or "--word" inside it would otherwise come back as a flag.
+ * Use only exact arguments before Claude's prompt or end-of-options marker.
  */
 const claudeFlagsBeforePrompt = ([program, ...args]: string[]): string[] => {
   const kept = [program];
   for (let index = 0; index < args.length; index++) {
     const arg = args[index];
-    if (!arg.startsWith("-") || arg === "-") break;
+    if (!arg.startsWith("-") || arg === "-" || arg === "--") break;
     kept.push(arg);
     if (CLAUDE_VALUE_FLAGS.has(arg) && index + 1 < args.length && !args[index + 1].startsWith("-")) kept.push(args[++index]);
   }
@@ -311,12 +311,13 @@ const claudeFlagsBeforePrompt = ([program, ...args]: string[]): string[] => {
 /** Resume command for a running Claude, from the session file it keeps for its own pid. */
 const claudeResumeFromFile = (pid: number, argv: string[]): { command: string[]; cwd?: string } | undefined => {
   try {
-    const session = JSON.parse(readFileSync(join(CLAUDE_SESSIONS_DIR, `${pid}.json`), "utf8")) as { sessionId?: unknown; cwd?: unknown };
-    if (typeof session.sessionId !== "string" || !/^[0-9a-f-]{36}$/.test(session.sessionId)) return undefined;
+    const session = JSON.parse(readFileSync(join(CLAUDE_SESSIONS_DIR, `${pid}.json`), "utf8")) as { sessionId?: unknown; cwd?: unknown; procStart?: unknown };
+    if (typeof session.sessionId !== "string" || !CONVERSATION_ID.test(session.sessionId) ||
+        !sessionFileIsThisProcess(pid, session.procStart)) return undefined;
     const command = claudeFlagsBeforePrompt(argv.length > 0 ? argv : ["claude"]);
     return {
       command: [command[0], "--resume", session.sessionId, ...claudeFlagsWithoutResume(command.slice(1))],
-      cwd: typeof session.cwd === "string" ? session.cwd : undefined,
+      cwd: nonempty(session.cwd) ? session.cwd : undefined,
     };
   } catch {
     return undefined;
@@ -360,6 +361,9 @@ const VERSION_NAMED = /^\d+\.\d+/;
 const programName = (foreground: RexProcess["foreground"]): string => {
   if (!foreground) return "shell";
   if (!VERSION_NAMED.test(foreground.name)) return foreground.name;
+  // Native Claude can run under a versioned binary. ps flattens paths
+  // containing spaces, so use the original executable name when available.
+  if (typeof foreground.argv0 === "string" && foreground.argv0.split("/").pop() === "claude") return "claude";
   return processArgv(foreground.pid)[0]?.split("/").pop() || foreground.name;
 };
 
@@ -383,7 +387,7 @@ const describePane = (
   const chosen = records.find((record) => record.chosen);
   if (chosen) {
     const resumeCwd = chosen.cwd ?? cwd;
-    if (chosen.command[0] !== "claude") return { ...pane, cwd: resumeCwd, resume: chosen.command, source: "rex" };
+    if (chosen.command[0].split("/").pop() !== "claude") return { ...pane, cwd: resumeCwd, resume: chosen.command, source: "rex" };
     const { command, dropped } = withoutClaudePrompt(chosen.command);
     return { ...pane, cwd: resumeCwd, resume: command, source: "rex", note: dropped ? "initial prompt dropped" : undefined };
   }
@@ -404,11 +408,16 @@ const describePane = (
     return { ...pane, resume, source: "continue",
       note: resume.includes("--continue") ? "most recent Antigravity conversation" : undefined };
   }
-  const argv = processArgv(foreground.pid);
   if (program === "claude") {
-    const found = claudeResumeFromFile(foreground.pid, argv);
-    if (found) return { ...pane, cwd: found.cwd ?? cwd, resume: found.command, source: "claude-file", note: "no Rex record; id from Claude's session file" };
+    const argv = exactArgv(foreground);
+    const found = claudeResumeFromFile(foreground.pid, argv ?? ["claude"]);
+    if (found) return { ...pane, cwd: found.cwd ?? cwd, resume: found.command, source: "claude-file",
+      note: argv ? "id from Claude's session file" : "id from Claude's session file, launch options unavailable" };
+    // Never fall through to a generic relaunch. It would repeat the initial prompt.
+    return { ...pane, resume: ["claude", "--resume"], source: "claude-unverified",
+      note: "No verified Claude session. Select the conversation manually." };
   }
+  const argv = processArgv(foreground.pid);
   return { ...pane, resume: argv.length > 0 ? argv : [program], source: "relaunch", note: "relaunches the program; no conversation resume known" };
 };
 
@@ -476,12 +485,20 @@ const save = (): void => {
   rememberOpenSinceBoot(panes.map(seenKey).filter((key): key is string => Boolean(key)));
   // After a reboot, write the first checkpoint even if the layout matches the pre-boot one, so
   // there is always a record of what was open since the boot.
-  const latest = tryCheckpoint(LATEST);
-  // Keep the last good copy even if a damaged dated file would otherwise
-  // leave the first post-boot save overwriting the only usable checkpoint.
-  if (latest) ensureDatedCopy(latest);
-  if (latest && Date.parse(latest.savedAt) >= bootTime().getTime() && sameLayout(latest.panes, panes)) {
-    console.log(`Unchanged since ${latest.savedAt}; nothing saved.`);
+  const mirror = tryCheckpoint(LATEST);
+  if (mirror) ensureDatedCopy(mirror);
+  // An interrupted save may have committed a newer dated file but not its
+  // mirror. Compare against what restore will see, even on an unchanged save.
+  let newest = mirror;
+  for (const file of listCheckpoints()) {
+    const saved = tryCheckpoint(file);
+    if (!saved) continue;
+    if (!newest || Date.parse(saved.savedAt) > Date.parse(newest.savedAt)) newest = saved;
+    break;
+  }
+  if (newest && Date.parse(newest.savedAt) >= bootTime().getTime() && sameLayout(newest.panes, panes)) {
+    if (mirror?.savedAt !== newest.savedAt) writeFileAtomic(LATEST, JSON.stringify(newest, null, 2));
+    console.log(`Unchanged since ${newest.savedAt}; nothing saved.`);
     return;
   }
   const checkpoint: Checkpoint = { savedAt: new Date().toISOString(), panes };
@@ -497,7 +514,7 @@ const save = (): void => {
 /** Compare what restore would do, ignoring pane titles (Codex animates its spinner in them). */
 const sameLayout = (before: PaneRecord[], after: PaneRecord[]): boolean => {
   const key = (panes: PaneRecord[]): string =>
-    JSON.stringify(panes.map(({ blockId, sessionLabel, windowLabel, cwd, program, resume }) => [blockId, sessionLabel, windowLabel, cwd, program, resume]));
+    JSON.stringify(panes.map(({ blockId, sessionLabel, windowLabel, cwd, program, resume, source }) => [blockId, sessionLabel, windowLabel, cwd, program, resume, source]));
   return key(before) === key(after);
 };
 
@@ -763,7 +780,7 @@ const RESTORE_RECORD = join(STATE_DIR, "restore-record.json");
 
 interface RestoreRecord {
   boot: number;
-  panes: Record<string, { sessionId: string; blockId: string; at: string; pending?: string; observed?: string }>;
+  panes: Record<string, { sessionId: string; blockId: string; at: string; pending?: string; observed?: string; conversation?: string | null }>;
 }
 
 const loadRestoreRecord = (): RestoreRecord => {
@@ -792,7 +809,16 @@ const loadCheckpoint = (file = LATEST): Checkpoint => {
         (p.note === undefined || typeof p.note === "string"))) {
     throw new Error(`Invalid checkpoint at ${file}`);
   }
-  return data as unknown as Checkpoint;
+  const checkpoint = data as unknown as Checkpoint;
+  // Older Rex records could include a prompt after "--" or an absolute
+  // Claude executable. Apply today's filter before preview or delivery.
+  for (const pane of checkpoint.panes) {
+    if (pane.resume && (pane.source === "claude-file" ||
+        (pane.source === "rex" && pane.resume[0].split("/").pop() === "claude"))) {
+      pane.resume = withoutClaudePrompt(pane.resume).command;
+    }
+  }
+  return checkpoint;
 };
 
 /** Only automatic selection can fall back. An explicitly requested file must stand on its own. */
@@ -800,7 +826,7 @@ const tryCheckpoint = (file: string): Checkpoint | undefined => {
   try { return loadCheckpoint(file); } catch { return undefined; }
 };
 
-const datedPath = (checkpoint: Checkpoint): string =>
+const datedPath = (checkpoint: Pick<Checkpoint, "savedAt">): string =>
   join(STATE_DIR, `checkpoint-${new Date(checkpoint.savedAt).toISOString().replace(/[:.]/g, "-")}.json`);
 
 const ensureDatedCopy = (checkpoint: Checkpoint): string => {
@@ -904,23 +930,28 @@ const conversationId = (command: string[]): string | undefined => {
 /** A session file left by a crashed Claude whose pid was reused must not count: match start times
  * (Claude writes procStart in UTC, so ask ps in UTC too). */
 const sessionFileIsThisProcess = (pid: number, procStart: unknown): boolean =>
-  typeof procStart !== "string" || processStart(pid) === sameWhitespace(procStart);
+  nonempty(procStart) && processStart(pid) === sameWhitespace(procStart);
 
-const openConversation = (pid: number): string | undefined => {
-  try {
-    const session = JSON.parse(readFileSync(join(CLAUDE_SESSIONS_DIR, `${pid}.json`), "utf8")) as { sessionId?: unknown; procStart?: unknown };
-    if (typeof session.sessionId === "string" && CONVERSATION_ID.test(session.sessionId) && sessionFileIsThisProcess(pid, session.procStart)) {
-      return session.sessionId.toLowerCase();
+const openConversation = (foreground: NonNullable<RexProcess["foreground"]>, program: string, sessionId: string, blockId: string): string | undefined => {
+  if (program === "claude") {
+    const active = claudeResumeFromFile(foreground.pid, ["claude"]);
+    if (active) return conversationId(active.command);
+    // A running Claude can predate procStart metadata or still be writing
+    // its session file. Rex's selected resume record can identify it.
+    const chosen = callBlock<{ records: RexResumeRecord[] }>(sessionId, blockId, "program_resume_records")
+      ?.records.find(record => record.chosen);
+    if (chosen && chosen.command[0].split("/").pop() === "claude") {
+      const id = conversationId(withoutClaudePrompt(chosen.command).command);
+      if (id) return id;
     }
-  } catch {
-    // not a Claude, or no session file
   }
-  return conversationId(processArgv(pid));
+  return conversationId(exactArgv(foreground) ?? processArgv(foreground.pid));
 };
 
 /** Conversation ids already open in any pane of any Rex session; undefined if Rex didn't answer every call. */
 interface OpenConversations {
   ids: Set<string>;
+  blockSessions: Map<string, string>;
   uncertainCodexIds: Set<string>;
   uncertainCodexDirs: Set<string>;
 }
@@ -928,6 +959,7 @@ interface OpenConversations {
 const runningConversations = (sessionIds: string[]): OpenConversations | undefined => {
   const failuresBefore = rexFailures;
   const ids = new Set<string>();
+  const blockSessions = new Map<string, string>();
   const uncertainCodexIds = new Set<string>();
   const uncertainCodexDirs = new Set<string>();
   const db = openCodexDb();
@@ -935,10 +967,12 @@ const runningConversations = (sessionIds: string[]): OpenConversations | undefin
     for (const sessionId of sessionIds) {
       const blocks = rexJson<{ blocks: { block_id: string; flavor: string }[] }>("block", "ls", "-s", sessionId, "--json")?.blocks ?? [];
       for (const { block_id: blockId, flavor } of blocks) {
+        blockSessions.set(blockId, sessionId);
         if (!flavor.endsWith("terminal.shell")) continue;
         const foreground = callBlock<RexProcess>(sessionId, blockId, "process")?.foreground;
         if (!foreground || SHELLS.has(foreground.name)) continue;
-        if (programName(foreground) === "codex") {
+        const program = programName(foreground);
+        if (program === "codex") {
           // An in-app thread switch leaves the original resume ID in ps. Match
           // the live title just like save, but never infer "open" from recency.
           const title = callBlock<{ title: string }>(sessionId, blockId, "title")?.title ?? "";
@@ -954,14 +988,14 @@ const runningConversations = (sessionIds: string[]): OpenConversations | undefin
           }
           continue;
         }
-        const id = openConversation(foreground.pid);
+        const id = openConversation(foreground, program, sessionId, blockId);
         if (id) ids.add(id);
       }
     }
   } finally {
     db?.close();
   }
-  return rexFailures === failuresBefore ? { ids, uncertainCodexIds, uncertainCodexDirs } : undefined;
+  return rexFailures === failuresBefore ? { ids, blockSessions, uncertainCodexIds, uncertainCodexDirs } : undefined;
 };
 
 type Target = { sessionId: string; blockId: string; created: string } | { skip: string; reason?: PlanItem["reason"] };
@@ -1290,6 +1324,20 @@ const restoreUnlocked = (file: string, apply: boolean, reopenClosed: boolean): R
   if (liveSessions.size === 0 && !openConversations) throw new Error("Could not reach Rex. Open the Rex app, then try again.");
   if (!openConversations) throw new Error("Rex did not answer while checking open tabs; nothing restored. Try again in a minute.");
   const record = loadRestoreRecord();
+  // Rex keeps a block ID when its pane moves between sessions. Follow the
+  // block so an outstanding send cannot look closed just because it moved.
+  for (const [key, entry] of Object.entries(record.panes)) {
+    entry.sessionId = openConversations.blockSessions.get(entry.blockId) ?? entry.sessionId;
+    // Older records predate the conversation field. Recover it from the
+    // original snapshot. Missing snapshot means unknown, not "no ID".
+    if (entry.pending && entry.conversation === undefined) {
+      const savedAt = key.split("#")[0];
+      if (!Number.isFinite(Date.parse(savedAt))) continue;
+      const original = savedAt === checkpoint.savedAt ? checkpoint : tryCheckpoint(datedPath({ savedAt }));
+      const source = original?.panes.find(pane => recordKey(original, pane) === key);
+      if (source?.resume) entry.conversation = conversationId(source.resume) ?? null;
+    }
+  }
   // Record what is open right now (dry runs too, e.g. the app's plan at login).
   rememberOpenSinceBoot(openConversations.ids);
   // Only a checkpoint from before the boot can have tabs "closed since the reboot". Restoring a
@@ -1306,8 +1354,10 @@ const restoreUnlocked = (file: string, apply: boolean, reopenClosed: boolean): R
 
   for (const pane of checkpoint.panes) {
     if (!pane.resume) continue;
-    const unresolved = pane.source === "codex-guess";
-    const command = unresolved ? "codex resume" : `cd ${shellQuote(pane.cwd)} && ${pane.resume.map(shellQuote).join(" ")}`;
+    const manualClaude = pane.source === "claude-unverified" ||
+      (pane.source === "relaunch" && (pane.program === "claude" || pane.resume[0].split("/").pop() === "claude"));
+    const unresolved = manualClaude || pane.source === "codex-guess";
+    const command = manualClaude ? "claude --resume" : unresolved ? "codex resume" : `cd ${shellQuote(pane.cwd)} && ${pane.resume.map(shellQuote).join(" ")}`;
     const base = { sessionLabel: pane.sessionLabel, windowLabel: pane.windowLabel, program: pane.program, source: pane.source, command, note: pane.note };
     if (isExcluded(excludeRules, pane.sessionLabel, pane.blockId)) {
       items.push({ ...base, action: "skip", detail: EXCLUDED });
@@ -1319,7 +1369,7 @@ const restoreUnlocked = (file: string, apply: boolean, reopenClosed: boolean): R
     }
     if (unresolved) {
       items.push({ ...base, action: "skip", reason: "failed", note: undefined,
-        detail: "No verified Codex thread. Select the conversation manually." });
+        detail: manualClaude ? "No verified Claude session. Select the conversation manually." : "No verified Codex thread. Select the conversation manually." });
       continue;
     }
     const id = conversationId(pane.resume);
@@ -1334,6 +1384,29 @@ const restoreUnlocked = (file: string, apply: boolean, reopenClosed: boolean): R
     }
     const key = recordKey(checkpoint, pane);
     const earlier = record.panes[key];
+    // The same source pane, destination or conversation can appear in
+    // multiple snapshots. A pending send is a reservation across all of them.
+    let reserved = false;
+    for (const [otherKey, entry] of Object.entries(record.panes)) {
+      if (otherKey === key || !entry.pending) continue;
+      if (entry.blockId !== pane.blockId && entry.blockId !== earlier?.blockId && !otherKey.endsWith("#" + pane.blockId) &&
+          !(id && (entry.conversation === undefined || entry.conversation === id))) continue;
+      if (earlierTabOpen(entry, liveSessions) === false) continue;
+      // A different checkpoint can target a different program. Only an
+      // explicit receipt can settle its send here.
+      if (CONVERSATION_ID.test(entry.pending)) {
+        try {
+          const receipt = readFileSync(receiptPath(entry.pending), "utf8");
+          if (receipt === "failed" || receipt === "ok") continue;
+        } catch { /* No receipt yet. */ }
+      }
+      reserved = true;
+      break;
+    }
+    if (reserved) {
+      items.push({ ...base, action: "skip", reason: "failed", detail: UNCONFIRMED });
+      continue;
+    }
     const stillOpen = earlier ? earlierTabOpen(earlier, liveSessions) : false;
     if (stillOpen === undefined) {
       items.push({ ...base, action: "skip", reason: "failed", detail: NO_ANSWER });
@@ -1357,7 +1430,9 @@ const restoreUnlocked = (file: string, apply: boolean, reopenClosed: boolean): R
       taken.delete(earlier.blockId);
     }
     // Its tab was open at some point since the reboot and is gone now: the user closed it.
-    const mayCreate = reopenClosed || ![paneKey(pane), seenKey(pane)].some((key) => key && openSinceTheBoot.has(key));
+    // A failed launch in a still-open replacement tab is a retry, even
+    // when the app saw it alive during its automatic post-restore refresh.
+    const mayCreate = stillOpen || reopenClosed || ![paneKey(pane), seenKey(pane)].some((key) => key && openSinceTheBoot.has(key));
     if (mayCreate) {
       try {
         if (!statSync(pane.cwd).isDirectory()) throw new Error();
@@ -1398,21 +1473,24 @@ const restoreUnlocked = (file: string, apply: boolean, reopenClosed: boolean): R
       // One terminal write prevents a failed second call leaving a half-sent command for a retry.
       const pending = randomUUID();
       const path = shellQuote(receiptPath(pending));
-      const delivery = { sessionId: target.sessionId, blockId: target.blockId, at: new Date().toISOString(), pending };
+      const delivery = { sessionId: target.sessionId, blockId: target.blockId, at: new Date().toISOString(), pending, conversation: id ?? null };
+      // Journal before delivery so a crash during rex send cannot lose the reservation.
+      record.panes[key] = delivery;
+      saveRestoreRecord(record);
       deliveryUncertain = false;
       rex("send", "-s", target.sessionId, "-b", target.blockId, `${command} && printf ok > ${path} || printf failed > ${path}\r`);
       if (rexFailures !== failuresBefore) {
         if (deliveryUncertain) {
-          record.panes[key] = delivery;
-          saveRestoreRecord(record);
           taken.add(target.blockId);
           if (id) openConversations.ids.add(id);
+        } else {
+          if (earlier) record.panes[key] = earlier;
+          else delete record.panes[key];
+          saveRestoreRecord(record);
         }
         items.push({ ...base, action: "skip", reason: "failed", detail: deliveryUncertain ? UNCONFIRMED : "Could not start Rex CLI. Check the installation and retry." });
         continue;
       }
-      record.panes[key] = delivery;
-      saveRestoreRecord(record);
       taken.add(target.blockId);
       const outcome = launchStatus(record.panes[key], pane, true);
       if (outcome !== "ok") {
@@ -1543,6 +1621,7 @@ const autorestoreThisBoot = (boot: Date, log: (message: string) => void): string
 
 const main = (): void => {
   const [command = "save", ...rest] = process.argv.slice(2);
+  if (command === "--check-runtime") return;
   const apply = rest.includes("--apply");
   const json = rest.includes("--json");
   const file = rest.find((arg) => !arg.startsWith("--"));

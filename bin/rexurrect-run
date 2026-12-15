@@ -3,13 +3,16 @@
 # auto-save and Rexurrect.app). Picks the newest nvm Node 22+, which has
 # node:sqlite, else Homebrew's node. The script lives next to this wrapper.
 rex_dir="$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS"
-node_dirs=("$HOME"/.nvm/versions/node/v2[2-9].*/bin(N))
-node_dir=${node_dirs:+$(print -l $node_dirs | sort -V | tail -1)}
-export PATH="$HOME/.local/bin:$rex_dir:${node_dir:+$node_dir:}/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+node_dirs=("$HOME"/.nvm/versions/node/v(2[2-9]|[3-9][0-9]).*/bin(N))
+node_dir=${node_dirs:+$(print -rl -- "${node_dirs[@]}" | sort -V | tail -1)}
+export PATH="$HOME/.local/bin:$rex_dir:${node_dir:+$node_dir:}/opt/homebrew/bin:/usr/local/bin:$HOME/.volta/bin:/usr/bin:/bin"
 # Node 22.6-22.17 and 23.0-23.5 strip TypeScript types only behind a flag.
 flags=(--disable-warning=ExperimentalWarning --disable-warning=MODULE_TYPELESS_PACKAGE_JSON)
 version=(${(s:.:)${$(node -v 2>/dev/null)#v}})
 if (( ${version[1]:-0} == 22 && ${version[2]:-0} < 18 || ${version[1]:-0} == 23 && ${version[2]:-0} < 6 )); then
   flags+=(--experimental-strip-types)
+fi
+if (( ${version[1]:-0} == 22 && ${version[2]:-0} < 13 || ${version[1]:-0} == 23 && ${version[2]:-0} < 4 )); then
+  flags+=(--experimental-sqlite)
 fi
 exec node $flags "${0:A:h}/rexurrect.ts" "$@"

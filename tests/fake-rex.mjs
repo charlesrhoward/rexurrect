@@ -15,6 +15,7 @@ const record = (args) => appendFileSync(process.env.HOME + "/calls", JSON.string
 childProcess.execFileSync = (exe, argv) => {
   if (exe === "/usr/sbin/sysctl") return "sec = " + boot;
   if (exe.endsWith("/rexurrect-argv")) {
+    if (fixture.noHelper) throw new Error("helper unavailable");
     const args = fixture.exact ?? (fixture.argv ?? program).split(" ");
     return args.join("\0") + "\0";
   }
@@ -45,12 +46,12 @@ childProcess.execFileSync = (exe, argv) => {
         reads++;
         if (reads === fixture.badAt) return fixture.bad;
         const name = target === newBlock ? (fixture.newProgram ?? "zsh") : program;
-        return JSON.stringify({ foreground: { name, path: fixture.path, argv0: name, pid: 60001, cwd: "/tmp" } });
+        return JSON.stringify({ foreground: { name, path: fixture.path, argv0: fixture.argv0 ?? name, pid: 60001, cwd: "/tmp" } });
       }
       case "input_mode": return JSON.stringify({ canonical: !!fixture.canonical, echo: !!fixture.canonical, signals: true });
       case "title": return JSON.stringify({ title: fixture.title ?? "⠕ Current task | work" });
       case "pwd": return "{}"; // legitimately absent before OSC 7
-      case "program_resume_records": return '{"records":[]}';
+      case "program_resume_records": return JSON.stringify({ records: fixture.records ?? [] });
     }
   }
   if (command === "window" && sub === "new") {
