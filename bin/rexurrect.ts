@@ -252,6 +252,10 @@ const codexFlags = (argv: string[]): string[] => {
   return flags;
 };
 
+// Only flags that unconditionally require a following operand belong here.
+// Optional-value flags (-d/--debug, -w/--worktree, --from-pr, --teleport,
+// --remote-control, --prompt-suggestions) are omitted so `claude -w "prompt"`
+// cannot swallow and replay the initial prompt as a flag value.
 const CLAUDE_VALUE_FLAGS = new Set([
   "--resume", "-r", "--add-dir", "--model", "--permission-mode", "--settings", "--mcp-config", "--agent",
   "--agents", "--fallback-model", "--session-id", "--append-system-prompt", "--append-system-prompt-file",
@@ -260,7 +264,6 @@ const CLAUDE_VALUE_FLAGS = new Set([
   "--plugin-url", "--debug-file", "--max-budget-usd", "--max-turns", "--betas", "--autocompact", "--file",
   "--json-schema", "--input-format", "--output-format", "--setting-sources", "--environment",
   "--permission-prompts", "--permission-prompt-tool", "--remote-control-session-name-prefix",
-  "-d", "--debug", "-w", "--worktree", "--from-pr", "--teleport", "--remote-control", "--prompt-suggestions",
 ]);
 
 /**
@@ -885,13 +888,16 @@ const show = (file?: string): void => {
   for (const pane of checkpoint.panes) {
     const command = pane.resume ? pane.resume.join(" ") : "(shell only)";
     console.log(
-      `${truncate(pane.sessionLabel, 16)} ${truncate(pane.windowLabel, 24)} ${truncate(pane.source, 11)} ${command}${pane.note ? `   [${pane.note}]` : ""}`,
+      `${truncate(sanitizeForTerminal(pane.sessionLabel), 16)} ${truncate(sanitizeForTerminal(pane.windowLabel), 24)} ${truncate(pane.source, 11)} ${sanitizeForTerminal(command)}${pane.note ? `   [${sanitizeForTerminal(pane.note)}]` : ""}`,
     );
   }
 };
 
 const CONTROL_CHARS = /[\x00-\x1f\x7f-\x9f]/;
+const CONTROL_CHARS_GLOBAL = /[\x00-\x1f\x7f-\x9f]/g;
 const hasControlChars = (text: string): boolean => CONTROL_CHARS.test(text);
+const sanitizeForTerminal = (text: string): string =>
+  text.replace(CONTROL_CHARS_GLOBAL, (ch) => `\\x${ch.charCodeAt(0).toString(16).padStart(2, "0")}`);
 const shellQuote = (arg: string): string => {
   if (hasControlChars(arg)) throw new Error("Refusing to shell-quote control characters");
   if (/^[\w@%+=:,./-]+$/.test(arg)) return arg;
@@ -1621,15 +1627,17 @@ const hasFailures = (result: RestoreResult): boolean => result.items.some((item)
 
 const printRestore = (result: RestoreResult): void => {
   const heading = !result.applied ? "Dry run of" : hasFailures(result) ? "Incomplete restore of" : "Restored";
-  console.log(`${heading} checkpoint from ${result.savedAt}\n(${result.file})\n`);
+  console.log(`${heading} checkpoint from ${result.savedAt}\n(${sanitizeForTerminal(result.file)})\n`);
   for (const item of result.items) {
-    const label = `${truncate(item.sessionLabel, 16)} ${truncate(item.windowLabel, 24)}`;
+    const label = `${truncate(sanitizeForTerminal(item.sessionLabel), 16)} ${truncate(sanitizeForTerminal(item.windowLabel), 24)}`;
+    const detail = sanitizeForTerminal(item.detail);
+    const command = sanitizeForTerminal(item.command);
     if (item.action === "skip") {
-      console.log(`${label} skip: ${item.detail}${item.detail.startsWith("this pane") ? `: ${item.command}` : ""}`);
+      console.log(`${label} skip: ${detail}${item.detail.startsWith("this pane") ? `: ${command}` : ""}`);
       continue;
     }
-    const where = item.detail === "same pane" ? "" : ` (${item.detail})`;
-    console.log(`${label} ${result.applied ? "ran" : "would run"}${where}: ${item.command}`);
+    const where = item.detail === "same pane" ? "" : ` (${detail})`;
+    console.log(`${label} ${result.applied ? "ran" : "would run"}${where}: ${command}`);
   }
   if (!result.applied) console.log("\nNothing was sent (only which tabs are open was noted). Add --apply to run these.");
 };

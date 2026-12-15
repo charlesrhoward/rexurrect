@@ -32,12 +32,12 @@ function sandbox(t, panes = [pane]) {
   const run = (fixture, ...args) => {
     const child = spawnSync(process.execPath, ["--no-warnings", "--import", join(import.meta.dirname, "fake-rex.mjs"),
       join(import.meta.dirname, "../bin/rexurrect.ts"), ...args], {
-      env: { HOME: home, PATH: home, FIXTURE: JSON.stringify({ sessionId, blockId, newBlock, boot, ...fixture }) },
+      env: { HOME: home, PATH: home, ...(fixture.env ?? {}), FIXTURE: JSON.stringify({ sessionId, blockId, newBlock, boot, ...fixture }) },
       timeout: 10000, encoding: "utf8",
     });
     assert.ifError(child.error);
     if (child.status === 0 || args.includes("--json")) assert.equal(child.stderr, "");
-    return { code: child.status, error: child.stderr, json: args.includes("--json") ? JSON.parse(child.stdout) : undefined };
+    return { code: child.status, out: child.stdout, error: child.stderr, json: args.includes("--json") ? JSON.parse(child.stdout) : undefined };
   };
   const restore = (fixture = {}, ...args) => run(fixture, "restore", "--json", ...args);
   const status = () => run({}, "status", "--json").json;
@@ -585,6 +585,40 @@ test("control characters in cwd or resume command are rejected before any termin
 });
 
 test("shell quoting escapes backslashes outside single quotes for POSIX and fish safety", (t) => {
+  const fishProbe = spawnSync("fish", ["--version"], { encoding: "utf8" });
+  const hasFish = !fishProbe.error && fishProbe.status === 0;
+  const cases = [
+    "foo\\'; evil #",
+    "trailing\\",
+    "\\",
+    "'",
+    "'''",
+    "\\'\\'",
+    "a\\b'c\\",
+    "$HOME $(id) `id` \"double\"",
+  ];
+  const prefix = `cd /tmp && codex resume ${current} --model `;
+  for (const value of cases) {
+    const s = sandbox(t, [{ ...pane, resume: ["codex", "resume", current, "--model", value] }]);
+    const plan = s.restore();
+    assert.equal(plan.code, 0);
+    const command = plan.json.items[0].command;
+    assert.ok(command.startsWith(prefix), `unexpected command: ${command}`);
+    const quoted = command.slice(prefix.length);
+
+    const shRes = spawnSync("/bin/sh", ["-c", `printf '%s' ${quoted}`], { encoding: "utf8" });
+    assert.ifError(shRes.error);
+    assert.equal(shRes.status, 0, `/bin/sh failed for ${JSON.stringify(value)}: ${shRes.stderr}`);
+    assert.equal(shRes.stdout, value, `/bin/sh round-trip mismatch for ${JSON.stringify(value)} via ${quoted}`);
+
+    if (hasFish) {
+      const fishRes = spawnSync("fish", ["-c", `printf '%s' ${quoted}`], { encoding: "utf8" });
+      assert.ifError(fishRes.error);
+      assert.equal(fishRes.status, 0, `fish failed for ${JSON.stringify(value)}: ${fishRes.stderr}`);
+      assert.equal(fishRes.stdout, value, `fish round-trip mismatch for ${JSON.stringify(value)} via ${quoted}`);
+    }
+  }
+
   const s = sandbox(t, [{ ...pane, resume: ["codex", "resume", current, "--model", "foo\\'; evil #"] }]);
   assert.equal(s.restore({}, "--apply").code, 0);
   const sent = s.calls()[0].at(-1);
@@ -668,6 +702,42 @@ test("Claude value flags keep their operands when stripping prompts", (t) => {
   const rexCmd = ["claude", "--resume", current, ...flags, "initial prompt"];
   assert.equal(s.run({ program: "claude", records: [{ chosen: true, command: rexCmd }] }, "save").code, 0);
   assert.deepEqual(s.read("latest.json").panes[0].resume, ["claude", "--resume", current, ...flags]);
+});
+
+test("optional-value Claude flags never swallow and replay the initial prompt", (t) => {
+  const s = sandbox(t);
+  claudeFile(s, "start");
+  for (const flag of ["-w", "--worktree", "-d", "--debug", "--from-pr", "--teleport", "--remote-control", "--prompt-suggestions"]) {
+    // 1. claudeFlagsBeforePrompt (Claude session file + exact argv)
+    const exact = ["claude", flag, "initial prompt"];
+    assert.equal(s.run({ program: "claude", exact }, "save").code, 0);
+    assert.deepEqual(s.read("latest.json").panes[0].resume, ["claude", "--resume", current, flag]);
+
+    // 2. withoutClaudePrompt (Rex chosen record): prompt must be dropped (note === "initial prompt dropped")
+    const rexCmd = ["claude", "--resume", current, flag, "initial prompt"];
+    assert.equal(s.run({ program: "claude", records: [{ chosen: true, command: rexCmd }] }, "save").code, 0);
+    const saved = s.read("latest.json").panes[0];
+    assert.deepEqual(saved.resume, ["claude", "--resume", current, flag]);
+    assert.equal(saved.note, "initial prompt dropped");
+  }
+});
+
+test("printRestore escapes control characters in labels and skipped commands", (t) => {
+  const s = sandbox(t, [
+    {
+      ...pane,
+      sessionLabel: "Work\x1b[31mRed",
+      windowLabel: "Tab\x9b2J",
+      resume: ["codex", "resume", current, "--model", "bad\x1b]0;pwn\x07\x9bmodel"],
+    },
+  ]);
+  // Trigger both unsafe-chars skip and "this pane is running rexurrect" skip path.
+  for (const env of [{}, { REX_BLOCK: blockId }]) {
+    const res = s.run({ env }, "restore");
+    assert.equal(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/.test(res.out), false, `raw control byte in output: ${JSON.stringify(res.out)}`);
+    assert.match(res.out, /\\x1b/);
+    assert.match(res.out, /\\x9b/);
+  }
 });
 
 test("missing working directory fails even when mayCreate is false on an existing idle tab", (t) => {
