@@ -363,3 +363,30 @@ test("invalid DB IDs and options before a cross-directory startup ID cannot fool
   assert.equal(s.restore(fixture, "--apply").code, 1);
   assert.deepEqual(s.calls(), []);
 });
+
+test("Codex action-required status keeps a unique conversation on save and during restore", (t) => {
+  const s = sandbox(t, [{ ...pane, blockId: lost }]);
+  addThreads(s);
+  const fixture = { program: "codex", title: "[ ! ] Action Required | Current task | work" };
+  assert.match(s.restore(fixture).json.items[0].detail, /already open/);
+  assert.equal(s.run(fixture, "save").code, 0);
+  assert.equal(s.read("latest.json").panes[0].resume[2], current);
+});
+
+test("Homebrew Antigravity CLI uses the stable launcher and one conversation selector", (t) => {
+  const s = sandbox(t);
+  const fixture = { program: "antigravity", path: "/opt/homebrew/Caskroom/antigravity-cli/version/antigravity" };
+  for (const selector of [[], ["--continue"], ["--conversation", current]]) {
+    const exact = [fixture.path, "--sandbox", ...selector];
+    assert.equal(s.run({ ...fixture, exact }, "save").code, 0);
+    assert.deepEqual(s.read("latest.json").panes[0].resume, ["agy", "--sandbox", ...(selector.length ? selector : ["--continue"])]);
+  }
+});
+
+test("an inline short Antigravity selector prevents duplicate restore", (t) => {
+  const s = sandbox(t, [{ ...pane, blockId: lost, program: "antigravity", source: "continue", resume: ["agy", "-r=" + current] }]);
+  const fixture = { program: "antigravity", argv: "antigravity --conversation " + current };
+  assert.match(s.restore(fixture).json.items[0].detail, /already open/);
+  assert.equal(s.restore(fixture, "--apply").code, 0);
+  assert.deepEqual(s.calls(), []);
+});

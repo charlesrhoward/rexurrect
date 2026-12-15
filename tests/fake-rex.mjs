@@ -45,7 +45,7 @@ childProcess.execFileSync = (exe, argv) => {
         reads++;
         if (reads === fixture.badAt) return fixture.bad;
         const name = target === newBlock ? (fixture.newProgram ?? "zsh") : program;
-        return JSON.stringify({ foreground: { name, argv0: name, pid: 60001, cwd: "/tmp" } });
+        return JSON.stringify({ foreground: { name, path: fixture.path, argv0: name, pid: 60001, cwd: "/tmp" } });
       }
       case "input_mode": return JSON.stringify({ canonical: !!fixture.canonical, echo: !!fixture.canonical, signals: true });
       case "title": return JSON.stringify({ title: fixture.title ?? "⠕ Current task | work" });

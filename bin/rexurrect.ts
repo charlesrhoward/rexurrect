@@ -63,7 +63,7 @@ interface Checkpoint {
 }
 
 interface RexProcess {
-  foreground?: { pid: number; name: string; cwd?: string; argv0?: string };
+  foreground?: { pid: number; name: string; cwd?: string; argv0?: string; path?: string };
   last_exit?: { exit_code: number } | null;
 }
 
@@ -191,7 +191,24 @@ const processArgv = (pid: number): string[] => {
   }
 };
 
-const flagsOf = (argv: string[]): string[] => argv.slice(1).filter((arg) => arg.startsWith("-"));
+/** Homebrew's agy wrapper runs a versioned executable named antigravity. */
+const antigravityCommand = (argv: string[]): string[] => {
+  const command = ["agy"];
+  let selected = false;
+  for (let i = 1; i < argv.length; i++) {
+    const arg = argv[i];
+    const flag = arg.split("=")[0];
+    if (["--conversation", "--resume", "-r", "--model", "--mode", "--effort", "--agent"].includes(flag)) {
+      if (arg.includes("=")) command.push(arg);
+      else if (argv[i + 1] && !argv[i + 1].startsWith("-")) command.push(arg, argv[++i]);
+      else break;
+      if (["--conversation", "--resume", "-r"].includes(flag)) selected = true;
+    } else if (arg === "--dangerously-skip-permissions" || arg === "--sandbox") command.push(arg);
+    else if (arg !== "-c" && arg !== "--continue") break;
+  }
+  if (!selected) command.push("--continue");
+  return command;
+};
 
 const CODEX_VALUE_FLAGS = new Set([
   "-m", "--model", "-p", "--profile", "-s", "--sandbox", "-a", "--ask-for-approval",
@@ -308,7 +325,8 @@ const claudeResumeFromFile = (pid: number, argv: string[]): { command: string[];
 
 /** "⠦ Fix the flaky login test | my-app" -> "Fix the flaky login test" */
 const codexThreadName = (title: string): string =>
-  title.replace(SPINNER_PREFIX, "").replace(/\s+\|\s+[^|]*$/, "").trim();
+  title.replace(/^\[ ! \] Action Required \| (?=.+ \| )/, "")
+    .replace(SPINNER_PREFIX, "").replace(/\s+\|\s+[^|]*$/, "").trim();
 
 const openCodexDb = (): DatabaseSync | undefined => {
   if (!existsSync(CODEX_DB)) return undefined;
@@ -381,13 +399,15 @@ const describePane = (
     return { ...pane, resume: ["codex", "resume", ...flags], source: "codex-guess",
       note: "No unique Codex thread match. Select the conversation manually." };
   }
+  if (program === "agy" || (program === "antigravity" && foreground.path?.includes("/antigravity-cli/"))) {
+    const resume = antigravityCommand(exactArgv(foreground) ?? processArgv(foreground.pid));
+    return { ...pane, resume, source: "continue",
+      note: resume.includes("--continue") ? "most recent Antigravity conversation" : undefined };
+  }
   const argv = processArgv(foreground.pid);
   if (program === "claude") {
     const found = claudeResumeFromFile(foreground.pid, argv);
     if (found) return { ...pane, cwd: found.cwd ?? cwd, resume: found.command, source: "claude-file", note: "no Rex record; id from Claude's session file" };
-  }
-  if (program === "agy") {
-    return { ...pane, resume: ["agy", ...flagsOf(argv), "--continue"], source: "continue", note: "most recent Antigravity conversation" };
   }
   return { ...pane, resume: argv.length > 0 ? argv : [program], source: "relaunch", note: "relaunches the program; no conversation resume known" };
 };
@@ -860,9 +880,9 @@ const CONVERSATION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-
 const conversationId = (command: string[]): string | undefined => {
   for (let index = 0; index < command.length; index++) {
     const arg = command[index];
-    const inline = arg.match(/^--(?:resume|session-id)=(.+)$/)?.[1];
+    const inline = arg.match(/^(?:--(?:resume|session-id|conversation)|-r)=(.+)$/)?.[1];
     if (inline && CONVERSATION_ID.test(inline)) return inline.toLowerCase();
-    if (!["--resume", "-r", "resume", "--session-id"].includes(arg)) continue;
+    if (!["--resume", "-r", "resume", "--session-id", "--conversation"].includes(arg)) continue;
     // The id is the next argument that isn't a flag; flags may come first (codex resume --x <id>).
     for (let j = index + 1; j < command.length; j++) {
       const next = command[j];

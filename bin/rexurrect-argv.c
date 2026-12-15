@@ -1,4 +1,4 @@
-// Darwin's ps joins argv with spaces. Preserve Codex argument boundaries.
+// Darwin's ps joins argv with spaces. Preserve agent argument boundaries.
 #include <sys/sysctl.h>
 #include <limits.h>
 #include <stdio.h>
@@ -29,7 +29,8 @@ int main(int argc, char **argv) {
     // truncated data. Rex provides the original argv[0] separately.
     if ((size_t)(stop - first) <= strlen(argv[2]) || strcmp(argv[2], first)) return 1;
     const char *name = strrchr(argv[2], '/');
-    if (strcmp(name ? name + 1 : argv[2], "codex")) return 1;
+    name = name ? name + 1 : argv[2];
+    if (strcmp(name, "codex") && strcmp(name, "agy") && strcmp(name, "antigravity")) return 1;
     for (int i = 0; i < count; i++) {
         const char *nul = memchr(p, 0, (size_t)(stop - p));
         if (!nul) return 1;
