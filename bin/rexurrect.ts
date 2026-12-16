@@ -4,6 +4,7 @@
  * resume them after a reboot.
  *
  *   rexurrect save                 record every pane (default command)
+ *   rexurrect save --force         also accept a save that loses most agent panes at once
  *   rexurrect show [FILE]          print a saved checkpoint
  *   rexurrect restore [FILE]       dry run: print what restore would do
  *   rexurrect restore [FILE] --apply   type the resume commands into the panes
@@ -20,6 +21,13 @@
  * A save that matches the newest checkpoint writes nothing. Checkpoints older
  * than 14 days are pruned, keeping at least the newest 50.
  *
+ * A save never shrinks the checkpoint on Rex's word alone. A pane Rex stops listing while its
+ * program is still on the pane's own terminal is kept from the last save. When most agent panes
+ * are gone or back to a bare shell and the Rex server has restarted since the last save, the
+ * last checkpoint stands for 20 minutes so it can still be restored (with a save every 15
+ * minutes, the first two after the restart are held); `save --force` accepts at once. Tabs closed
+ * while the same Rex server keeps running are simply saved as closed.
+ *
  * Restore without FILE uses the newest checkpoint saved before this Mac last
  * booted, so an auto-save that runs after a reboot (and records empty shells)
  * can't replace the layout you want back. With no reboot since, it uses latest.
@@ -31,17 +39,18 @@
  *                conversation id from Claude's own ~/.claude/sessions/<pid>.json.
  *   codex-title  Codex pane title matched to a thread name in ~/.codex/state_5.sqlite.
  *   codex-guess  No unique match. Never resumed automatically, including older guesses.
- *   continue     Antigravity: continues its most recent conversation.
+ *   agy-log      Antigravity: the conversation its own log says the pane has open.
+ *   continue     Antigravity without a readable log: continues its most recent conversation.
  *   relaunch     Unknown program: runs the same command line again.
  */
 import { execFileSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, uptime } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 
-type ResumeSource = "rex" | "claude-file" | "claude-unverified" | "codex-title" | "codex-guess" | "continue" | "relaunch" | "shell";
+type ResumeSource = "rex" | "claude-file" | "claude-unverified" | "codex-title" | "codex-guess" | "agy-log" | "continue" | "relaunch" | "shell";
 
 interface PaneRecord {
   sessionId: string;
@@ -55,11 +64,20 @@ interface PaneRecord {
   resume: string[] | null;
   source: ResumeSource;
   note?: string;
+  /** The pane's terminal device ("ttys012"), for telling its own program from one that merely inherited REX_BLOCK. */
+  tty?: string;
 }
+
+/** How a tab with split panes was divided: Rex's own tree, reduced to what restore needs. */
+type LayoutNode =
+  | { block: string }
+  | { direction: "horizontal" | "vertical"; ratio: number; before: LayoutNode; after: LayoutNode };
 
 interface Checkpoint {
   savedAt: string;
   panes: PaneRecord[];
+  /** Window id -> split tree, only for tabs that hold more than one pane. */
+  layouts?: Record<string, LayoutNode>;
 }
 
 interface RexProcess {
@@ -83,6 +101,7 @@ const REX_BUNDLE_ID = "com.superlogical.rex";
 const REX_CALL_TIMEOUT_MS = 20_000;
 const LATEST = join(STATE_DIR, "latest.json");
 const CODEX_DB = join(homedir(), ".codex/state_5.sqlite");
+const ANTIGRAVITY_DIR = join(homedir(), ".gemini/antigravity-cli");
 const CLAUDE_SESSIONS_DIR = join(homedir(), ".claude/sessions");
 const SHELLS = new Set(["zsh", "bash", "sh", "fish", "login", "-zsh", "-bash", "-fish", "-sh"]);
 const SPINNER_PREFIX = /^[\u2800-\u28ff] /u;
@@ -183,6 +202,16 @@ const exactArgv = ({ pid, argv0 }: NonNullable<RexProcess["foreground"]>): strin
   return undefined;
 };
 
+/** The terminal device a process is attached to, as ps names it ("ttys012"); undefined for none. */
+const processTty = (pid: number): string | undefined => {
+  try {
+    const tty = execFileSync("ps", ["-o", "tty=", "-p", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+    return /^ttys?\d+$/.test(tty) ? tty : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
 const processArgv = (pid: number): string[] => {
   try {
     const text = execFileSync("ps", ["-o", "args=", "-p", String(pid)], {
@@ -195,23 +224,72 @@ const processArgv = (pid: number): string[] => {
   }
 };
 
-/** Homebrew's agy wrapper runs a versioned executable named antigravity. */
-const antigravityCommand = (argv: string[]): string[] => {
+/**
+ * Homebrew's agy wrapper runs a versioned executable named antigravity. With `active` (the
+ * conversation the pane has open now) the launch selector is replaced: it is stale after /new.
+ */
+const antigravityCommand = (argv: string[], active?: string): string[] => {
   const command = ["agy"];
   let selected = false;
   for (let i = 1; i < argv.length; i++) {
     const arg = argv[i];
     const flag = arg.split("=")[0];
     if (["--conversation", "--resume", "-r", "--model", "--mode", "--effort", "--agent"].includes(flag)) {
-      if (arg.includes("=")) command.push(arg);
-      else if (argv[i + 1] && !argv[i + 1].startsWith("-")) command.push(arg, argv[++i]);
+      const selector = ["--conversation", "--resume", "-r"].includes(flag);
+      const keep = !(selector && active);
+      if (arg.includes("=")) { if (keep) command.push(arg); }
+      else if (argv[i + 1] && !argv[i + 1].startsWith("-")) { if (keep) command.push(arg, argv[i + 1]); i++; }
       else break;
-      if (["--conversation", "--resume", "-r"].includes(flag)) selected = true;
+      if (selector && keep) selected = true;
     } else if (arg === "--dangerously-skip-permissions" || arg === "--sandbox") command.push(arg);
     else if (arg !== "-c" && arg !== "--continue") break;
   }
-  if (!selected) command.push("--continue");
+  if (active) command.push("--conversation", active);
+  else if (!selected) command.push("--continue");
   return command;
+};
+
+const isAntigravity = (program: string, foreground: NonNullable<RexProcess["foreground"]>): boolean =>
+  program === "agy" || (program === "antigravity" && !!foreground.path?.includes("/antigravity-cli/"));
+
+// The line that names the conversation is normally near the end. A long run of tool output can
+// push it back, so a second, larger read follows only when the first finds nothing.
+const ANTIGRAVITY_LOG_TAILS_BYTES = [1024 * 1024, 32 * 1024 * 1024];
+const ANTIGRAVITY_ACTIVE = /(?:Streaming|Forwarding user message to) conversation ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/gi;
+
+/**
+ * The conversation an Antigravity process has open. Its command line can't say (`agy` and
+ * `agy --continue` name none), but each process writes its own log, held open as stdout, and
+ * logs the conversation it streams to the terminal and every message it forwards to one.
+ * The last such line is the pane's conversation. Called by full path: launchd's PATH has no
+ * /usr/sbin.
+ */
+const antigravityConversation = (pid: number): string | undefined => {
+  try {
+    const listing = execFileSync("/usr/sbin/lsof", ["-a", "-p", String(pid), "-d", "1", "-Fn"], {
+      encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000,
+    });
+    const file = listing.split("\n").find((line) => line.startsWith("n"))?.slice(1);
+    if (!file || dirname(file) !== join(ANTIGRAVITY_DIR, "log") || !/^cli-[^/]*\.log$/.test(basename(file))) return undefined;
+    const size = statSync(file).size;
+    let id: string | undefined;
+    for (const tail of ANTIGRAVITY_LOG_TAILS_BYTES) {
+      const start = Math.max(0, size - tail);
+      const buffer = Buffer.alloc(size - start);
+      const fd = openSync(file, "r");
+      try {
+        readSync(fd, buffer, 0, buffer.length, start);
+      } finally {
+        closeSync(fd);
+      }
+      for (const match of buffer.toString("utf8").matchAll(ANTIGRAVITY_ACTIVE)) id = match[1].toLowerCase();
+      if (id || start === 0) break;
+    }
+    // Only an id Antigravity can still open counts.
+    return id && existsSync(join(ANTIGRAVITY_DIR, "conversations", `${id}.db`)) ? id : undefined;
+  } catch {
+    return undefined;
+  }
 };
 
 const CODEX_VALUE_FLAGS = new Set([
@@ -336,9 +414,12 @@ const claudeResumeFromFile = (pid: number, argv: string[]): { command: string[];
   }
 };
 
-/** "⠦ Fix the flaky login test | my-app" -> "Fix the flaky login test" */
+/**
+ * "⠦ Fix the flaky login test | my-app" -> "Fix the flaky login test". Codex blinks its
+ * attention marker between "[ ! ]" and "[ . ]"; a save can land on either.
+ */
 const codexThreadName = (title: string): string =>
-  title.replace(/^\[ ! \] Action Required \| (?=.+ \| )/, "")
+  title.replace(/^\[ . \] Action Required \| (?=.+ \| )/u, "")
     .replace(SPINNER_PREFIX, "").replace(/\s+\|\s+[^|]*$/, "").trim();
 
 const openCodexDb = (): DatabaseSync | undefined => {
@@ -372,6 +453,8 @@ const VERSION_NAMED = /^\d+\.\d+/;
  */
 const programName = (foreground: RexProcess["foreground"]): string => {
   if (!foreground) return "shell";
+  // Antigravity's updater renames the binary under a running copy: "agy.1797432512988145000.old".
+  if (/^agy\.\d+\.old$/.test(foreground.name)) return "agy";
   if (!VERSION_NAMED.test(foreground.name)) return foreground.name;
   // Native Claude can run under a versioned binary. ps flattens paths
   // containing spaces, so use the original executable name when available.
@@ -391,9 +474,11 @@ const describePane = (
   const title = callBlock<{ title?: string }>(sessionId, blockId, "title")?.title ?? "";
   const program = programName(foreground);
   const cwd = foreground?.cwd ?? pwd;
-  const pane = { ...base, cwd, program, title };
+  const pane: Omit<PaneRecord, "resume" | "source"> = { ...base, cwd, program, title };
 
   if (SHELLS.has(program)) return { ...pane, program: "shell", resume: null, source: "shell" };
+  const tty = processTty(foreground.pid);
+  if (tty) pane.tty = tty;
 
   const records = callBlock<{ records?: RexResumeRecord[] }>(sessionId, blockId, "program_resume_records")?.records ?? [];
   const chosen = records.find((record) => record.chosen);
@@ -415,8 +500,11 @@ const describePane = (
     return { ...pane, resume: ["codex", "resume", ...flags], source: "codex-guess",
       note: "No unique Codex thread match. Select the conversation manually." };
   }
-  if (program === "agy" || (program === "antigravity" && foreground.path?.includes("/antigravity-cli/"))) {
-    const resume = antigravityCommand(exactArgv(foreground) ?? processArgv(foreground.pid));
+  if (isAntigravity(program, foreground)) {
+    const argv = exactArgv(foreground) ?? processArgv(foreground.pid);
+    const active = antigravityConversation(foreground.pid);
+    if (active) return { ...pane, resume: antigravityCommand(argv, active), source: "agy-log" };
+    const resume = antigravityCommand(argv);
     return { ...pane, resume, source: "continue",
       note: resume.includes("--continue") ? "most recent Antigravity conversation" : undefined };
   }
@@ -462,7 +550,135 @@ const isExcluded = (rules: ExcludeRules, sessionLabel: string, blockId: string):
   rules.sessionPatterns.some((pattern) => pattern.test(sessionLabel)) ||
   rules.blockSuffixes.some((suffix) => blockId.endsWith(suffix));
 
-const save = (): void => {
+/** Rex's layout tree for one tab, kept only when it really splits the tab. */
+const layoutNode = (value: unknown, depth = 0): LayoutNode | undefined => {
+  if (!object(value) || depth > 32) return undefined;
+  if (nonempty(value.block_id)) return { block: value.block_id };
+  const split = value.split;
+  if (!object(split) || (split.direction !== "horizontal" && split.direction !== "vertical") ||
+      typeof split.ratio !== "number" || !(split.ratio > 0 && split.ratio < 1)) return undefined;
+  const before = layoutNode(split.before, depth + 1);
+  const after = layoutNode(split.after, depth + 1);
+  // Rounded: a ratio is a float, and noise in it must not look like a changed layout.
+  return before && after ? { direction: split.direction, ratio: Math.round(split.ratio * 100) / 100, before, after } : undefined;
+};
+
+/** A saved tree, checked again on the way in: a checkpoint is a file anyone can edit. */
+const savedLayout = (value: unknown, depth = 0): LayoutNode | undefined => {
+  if (!object(value) || depth > 32) return undefined;
+  if (nonempty(value.block)) return { block: value.block };
+  if ((value.direction !== "horizontal" && value.direction !== "vertical") ||
+      typeof value.ratio !== "number" || !(value.ratio > 0 && value.ratio < 1)) return undefined;
+  const before = savedLayout(value.before, depth + 1);
+  const after = savedLayout(value.after, depth + 1);
+  return before && after ? { direction: value.direction, ratio: value.ratio, before, after } : undefined;
+};
+
+const layoutLeaves = (node: LayoutNode): string[] =>
+  "block" in node ? [node.block] : [...layoutLeaves(node.before), ...layoutLeaves(node.after)];
+
+/**
+ * Rex blocks with a program still attached to a terminal, and which terminals: read from the
+ * REX_BLOCK each pane's processes inherit. A daemon that outlived its tab has no terminal and is
+ * left out. A program that opened terminals of its own (tmux, an editor started from the pane)
+ * passes REX_BLOCK on, so callers must also match the pane's own terminal. Empty when ps can't
+ * answer, which callers read as "nothing provably running".
+ */
+const terminalsByBlock = (): Map<string, Set<string>> => {
+  const running = new Map<string, Set<string>>();
+  try {
+    const listing = execFileSync("ps", ["-axEww", "-o", "pid=,tty=,command="], {
+      encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 15_000, maxBuffer: 256 * 1024 * 1024,
+    });
+    for (const line of listing.split("\n")) {
+      const tty = line.match(/^\s*\d+\s+(ttys?\d+)\s/)?.[1];
+      if (!tty) continue;
+      for (const match of line.matchAll(/ REX_BLOCK=(block:[0-9a-f-]{36})(?= |$)/g)) {
+        if (!running.has(match[1])) running.set(match[1], new Set());
+        running.get(match[1])!.add(tty);
+      }
+    }
+  } catch {
+    // Unknown is not "running".
+  }
+  return running;
+};
+
+/** Whether the program a saved pane ran is still attached to that pane's own terminal. */
+const stillOnItsTerminal = (pane: PaneRecord, terminals: Map<string, Set<string>>): boolean =>
+  !!pane.tty && !!terminals.get(pane.blockId)?.has(pane.tty);
+
+/** When the Rex server started. A restart is what turns every agent tab into a bare shell. */
+const rexStartedMs = (): number | undefined => {
+  const failures = rexFailures;
+  const output = rex("whoami", "--json");
+  rexFailures = failures;
+  try {
+    const started = Date.parse((JSON.parse(output) as { started_at?: string }).started_at ?? "");
+    return Number.isFinite(started) ? started : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+/** The same split with only the saved panes in it: excluded panes and other blocks drop out. */
+const prunedLayout = (node: LayoutNode, saved: Set<string>): LayoutNode | undefined => {
+  if ("block" in node) return saved.has(node.block) ? node : undefined;
+  const before = prunedLayout(node.before, saved);
+  const after = prunedLayout(node.after, saved);
+  return before && after ? { ...node, before, after } : before ?? after;
+};
+
+/**
+ * A save refused because most agent panes vanished at once. The file is this boot's record of
+ * when that was first seen; status (and the app) show its message.
+ */
+const SAVE_HELD = join(STATE_DIR, "save-held.json");
+const SAVE_HOLD_MS = 20 * 60 * 1000;
+// A hold is one stretch of saves that each saw the loss. Two auto-save intervals without one
+// (Rex down, saves off) and the next loss starts its own hold.
+const SAVE_HOLD_SEEN_WITHIN_MS = 40 * 60 * 1000;
+const CLOSING_TAB_GRACE_MS = 4000;
+const MASS_LOSS_MIN_PANES = 3;
+
+interface SaveHeld {
+  boot: number;
+  since: string;
+  seen: string;
+  message: string;
+}
+
+const loadSaveHeld = (): SaveHeld | undefined => {
+  try {
+    const held = JSON.parse(readFileSync(SAVE_HELD, "utf8")) as Partial<SaveHeld>;
+    if (isThisBoot(held.boot) && nonempty(held.since) && Number.isFinite(Date.parse(held.since)) && nonempty(held.message) &&
+        nonempty(held.seen) && Date.now() - Date.parse(held.seen) < SAVE_HOLD_SEEN_WITHIN_MS) {
+      return held as SaveHeld;
+    }
+  } catch {
+    // none, or unreadable
+  }
+  return undefined;
+};
+
+const clearSaveHeld = (): void => {
+  try {
+    unlinkSync(SAVE_HELD);
+  } catch {
+    // nothing held
+  }
+};
+
+/** What a person calls the tab: its label, or for an unnamed tab the title its program set. */
+const DEFAULT_WINDOW_LABEL = /^Window [0-9a-f]{8}$/;
+const hasDefaultWindowLabel = (pane: Pick<PaneRecord, "windowId" | "windowLabel">): boolean =>
+  DEFAULT_WINDOW_LABEL.test(pane.windowLabel) && pane.windowId.endsWith(pane.windowLabel.slice("Window ".length));
+const tabName = (pane: PaneRecord): string => {
+  if (!hasDefaultWindowLabel(pane)) return pane.windowLabel;
+  return pane.title?.replace(SPINNER_PREFIX, "").trim() || pane.windowLabel;
+};
+
+const save = (force = false): void => {
   const release = acquireLock(SAVE_LOCK, { waitMs: SAVE_LOCK_WAIT_MS, basePollMs: 100, maxPollMs: 1000 });
   if (!release) throw new Error("Another save is already running. Wait for it to finish, then try again.");
   try {
@@ -475,12 +691,22 @@ const save = (): void => {
     const codexDb = openCodexDb();
     const excludeRules = loadExcludeRules();
     const panes: PaneRecord[] = [];
+    const layouts: Record<string, LayoutNode> = {};
+    // Every block Rex listed, whatever it is: a pane is only "gone" when Rex no longer lists it.
+    const listed = new Set<string>();
     try {
       for (const session of sessions) {
-        const windows = rexJson<{ windows: { window_id: string; label?: string }[] }>("window", "ls", "-s", session.session_id, "--json")?.windows ?? [];
+        const windows = rexJson<{ windows: { window_id: string; label?: string; layers?: { kind?: string; layout?: unknown }[] }[] }>("window", "ls", "-s", session.session_id, "--json")?.windows ?? [];
         const windowLabels = new Map(windows.map((window) => [window.window_id, window.label ?? ""]));
+        for (const window of windows) {
+          for (const layer of window.layers ?? []) {
+            const tree = layer.kind === "tiled" ? layoutNode(layer.layout) : undefined;
+            if (tree && !("block" in tree)) layouts[window.window_id] = tree;
+          }
+        }
         const blocks = rexJson<{ blocks: { block_id: string; flavor: string; window_id: string }[] }>("block", "ls", "-s", session.session_id, "--json")?.blocks ?? [];
         for (const block of blocks) {
+          listed.add(block.block_id);
           if (!block.flavor.endsWith("terminal.shell")) continue;
           if (isExcluded(excludeRules, session.label, block.block_id)) continue;
           const pane = describePane({
@@ -499,12 +725,8 @@ const save = (): void => {
     if (rexFailures > 0) {
       throw new Error(`Rex did not answer ${rexFailures} call(s); nothing saved, the last checkpoint stands.`);
     }
-    if (panes.length === 0) throw new Error("Rex has no panes open; nothing saved.");
 
     mkdirSync(STATE_DIR, { recursive: true });
-    rememberOpenSinceBoot(panes.map(seenKey).filter((key): key is string => Boolean(key)));
-    // After a reboot, write the first checkpoint even if the layout matches the pre-boot one, so
-    // there is always a record of what was open since the boot.
     const mirror = tryCheckpoint(LATEST);
     if (mirror) ensureDatedCopy(mirror);
     // An interrupted save may have committed a newer dated file but not its
@@ -516,17 +738,88 @@ const save = (): void => {
       if (!newest || Date.parse(saved.savedAt) > Date.parse(newest.savedAt)) newest = saved;
       break;
     }
+    // Only a checkpoint from this boot can be shrunk by this save: after a reboot restore
+    // already prefers the pre-boot one.
+    const newestMs = newest ? Date.parse(newest.savedAt) : NaN;
+    const baseline = newest && newestMs >= bootTime().getTime() && newestMs <= capturedMs ? newest : undefined;
+    if (baseline) {
+      // A half-hung Rex can answer every call and still leave tabs out. A pane whose program is
+      // still attached to its own terminal is open, whatever the listing says: keep its record.
+      // Asked twice, a few seconds apart: the program in a tab closed a moment ago is still exiting.
+      const unlisted = baseline.panes.filter((pane) => pane.tty && !listed.has(pane.blockId) && !isExcluded(excludeRules, pane.sessionLabel, pane.blockId));
+      const terminals = unlisted.length > 0 ? terminalsByBlock() : new Map<string, Set<string>>();
+      let kept = unlisted.filter((pane) => stillOnItsTerminal(pane, terminals));
+      if (kept.length > 0) {
+        sleepMs(CLOSING_TAB_GRACE_MS);
+        const again = terminalsByBlock();
+        kept = kept.filter((pane) => stillOnItsTerminal(pane, again));
+      }
+      if (kept.length > 0) {
+        panes.push(...kept);
+        for (const pane of kept) {
+          const tree = baseline.layouts?.[pane.windowId];
+          if (tree && !layouts[pane.windowId]) layouts[pane.windowId] = tree;
+        }
+        console.log(`Rex left out ${kept.length} pane(s) that are still running (${kept.map((pane) => sanitizeForTerminal(tabName(pane))).join(", ")}); kept from the last save.`);
+      }
+    }
+    if (panes.length === 0) throw new Error("Rex has no panes open; nothing saved.");
+    // After a reboot, write the first checkpoint even if the layout matches the pre-boot one, so
+    // there is always a record of what was open since the boot.
+    rememberOpenSinceBoot(panes.map(seenKey).filter((key): key is string => Boolean(key)));
+
+    if (baseline && !force) {
+      // Agent panes that are gone or back to a bare shell since the last save. While the same Rex
+      // server has been running that is someone closing tabs, and is saved as it is. After a
+      // restart it is Rex bringing every tab back as a shell (or not at all): saving that would
+      // replace the checkpoint someone is about to restore. A conversation restored into a new
+      // tab has a new block id, so it is matched by what it runs, not where.
+      const identity = (pane: PaneRecord): string =>
+        conversationId(pane.resume ?? []) ?? `${pane.sessionLabel}\u0000${(pane.resume ?? []).join(" ")}`;
+      const now = new Map(panes.map((pane) => [pane.blockId, pane]));
+      const open = new Set(panes.filter((pane) => pane.resume).map(identity));
+      const agents = baseline.panes.filter((pane) => pane.resume && !isExcluded(excludeRules, pane.sessionLabel, pane.blockId));
+      const lost = agents.filter((pane) => !now.get(pane.blockId)?.resume && !open.has(identity(pane)));
+      if (lost.length >= MASS_LOSS_MIN_PANES && lost.length * 2 >= agents.length) {
+        const rexStarted = rexStartedMs();
+        // No start time (a Rex without `whoami --json`): a restart can't be told from closed
+        // tabs, and closed tabs are the everyday case. Save, and say why nothing was held.
+        if (rexStarted === undefined) console.log(`Could not read when Rex started; ${lost.length} agent pane(s) gone are saved as closed.`);
+        const restarted = rexStarted !== undefined && rexStarted > newestMs;
+        const since = loadSaveHeld()?.since ?? capturedAt;
+        if (restarted && capturedMs - Date.parse(since) < SAVE_HOLD_MS) {
+          const message = `Held: ${lost.length} of ${agents.length} agent panes in the last save are gone since Rex restarted (${lost.map((pane) => sanitizeForTerminal(tabName(pane))).join(", ")}). ` +
+            `The save from ${baseline.savedAt} stands so they can be restored; this is accepted after ${SAVE_HOLD_MS / 60_000} minutes, or now with "rexurrect save --force".`;
+          writeFileAtomic(SAVE_HELD, JSON.stringify({ boot: bootSeconds(), since, seen: capturedAt, message } satisfies SaveHeld));
+          throw new Error(message);
+        }
+        if (restarted) {
+          console.log(`Accepting a save without ${lost.length} agent pane(s) gone since ${since}. They remain in ${datedPath(baseline)}.`);
+        }
+      }
+    }
+    clearSaveHeld();
+
+    // Excluded panes are never saved, in a split either.
+    const savedBlocks = new Set(panes.map((pane) => pane.blockId));
+    for (const [windowId, tree] of Object.entries(layouts)) {
+      const pruned = prunedLayout(tree, savedBlocks);
+      if (pruned && !("block" in pruned)) layouts[windowId] = pruned;
+      else delete layouts[windowId];
+    }
     if (newest && Date.parse(newest.savedAt) > capturedMs) {
       if (mirror?.savedAt !== newest.savedAt) writeFileAtomic(LATEST, JSON.stringify(newest, null, 2));
       console.log(`Newer checkpoint ${newest.savedAt} already exists; nothing saved.`);
       return;
     }
-    if (newest && Date.parse(newest.savedAt) >= bootTime().getTime() && sameLayout(newest.panes, panes)) {
+    const hasLayouts = Object.keys(layouts).length > 0;
+    if (newest && Date.parse(newest.savedAt) >= bootTime().getTime() && sameLayout(newest.panes, panes) &&
+        layoutsKey(newest.layouts) === layoutsKey(layouts)) {
       if (mirror?.savedAt !== newest.savedAt) writeFileAtomic(LATEST, JSON.stringify(newest, null, 2));
       console.log(`Unchanged since ${newest.savedAt}; nothing saved.`);
       return;
     }
-    const checkpoint: Checkpoint = { savedAt: capturedAt, panes };
+    const checkpoint: Checkpoint = { savedAt: capturedAt, panes, ...(hasLayouts ? { layouts } : {}) };
     const file = datedPath(checkpoint);
     const contents = JSON.stringify(checkpoint, null, 2);
     writeFileAtomic(file, contents);
@@ -542,9 +835,13 @@ const save = (): void => {
 /** Compare what restore would do, ignoring pane titles (Codex animates its spinner in them). */
 const sameLayout = (before: PaneRecord[], after: PaneRecord[]): boolean => {
   const key = (panes: PaneRecord[]): string =>
-    JSON.stringify(panes.map(({ blockId, sessionLabel, windowLabel, cwd, program, resume, source }) => [blockId, sessionLabel, windowLabel, cwd, program, resume, source]));
+    JSON.stringify(panes.map(({ blockId, sessionLabel, windowLabel, cwd, program, resume, source, tty }) => [blockId, sessionLabel, windowLabel, cwd, program, resume, source, tty ?? null]));
   return key(before) === key(after);
 };
+
+/** Split layouts in a fixed window order, so two captures of the same tabs compare equal. */
+const layoutsKey = (layouts: Record<string, LayoutNode> = {}): string =>
+  JSON.stringify(Object.keys(layouts).sort().map((windowId) => [windowId, layouts[windowId]]));
 
 /** Checkpoint files, newest first. */
 const listCheckpoints = (): string[] =>
@@ -901,6 +1198,11 @@ const RESTORE_RECORD = join(STATE_DIR, "restore-record.json");
 interface RestoreRecord {
   boot: number;
   panes: Record<string, { sessionId: string; blockId: string; at: string; pending?: string; observed?: string; conversation?: string | null }>;
+  /**
+   * Unnamed tabs a restore made for a pane and has not started anything in yet (the shell was
+   * still loading, the send failed). The next pass finds the tab here: it has no label to go by.
+   */
+  tabs?: Record<string, { sessionId: string; blockId: string }>;
 }
 
 const loadRestoreRecord = (): RestoreRecord => {
@@ -930,6 +1232,16 @@ const loadCheckpoint = (file = LATEST): Checkpoint => {
     throw new Error(`Invalid checkpoint at ${file}`);
   }
   const checkpoint = data as unknown as Checkpoint;
+  // Split layouts are a nicety: a malformed one is dropped, never a reason to reject the save.
+  const layouts: Record<string, LayoutNode> = {};
+  if (object(data.layouts)) {
+    for (const [windowId, tree] of Object.entries(data.layouts)) {
+      const node = savedLayout(tree);
+      if (node && !("block" in node)) layouts[windowId] = node;
+    }
+  }
+  if (Object.keys(layouts).length > 0) checkpoint.layouts = layouts;
+  else delete checkpoint.layouts;
   // Older Rex records could include a prompt after "--" or an absolute
   // Claude executable. Apply today's filter before preview or delivery.
   for (const pane of checkpoint.panes) {
@@ -992,7 +1304,7 @@ const show = (file?: string): void => {
   for (const pane of checkpoint.panes) {
     const command = pane.resume ? pane.resume.join(" ") : "(shell only)";
     console.log(
-      `${truncate(sanitizeForTerminal(pane.sessionLabel), 16)} ${truncate(sanitizeForTerminal(pane.windowLabel), 24)} ${truncate(pane.source, 11)} ${sanitizeForTerminal(command)}${pane.note ? `   [${sanitizeForTerminal(pane.note)}]` : ""}`,
+      `${truncate(sanitizeForTerminal(pane.sessionLabel), 16)} ${truncate(sanitizeForTerminal(tabName(pane)), 24)} ${truncate(pane.source, 11)} ${sanitizeForTerminal(command)}${pane.note ? `   [${sanitizeForTerminal(pane.note)}]` : ""}`,
     );
   }
 };
@@ -1074,6 +1386,10 @@ const openConversation = (foreground: NonNullable<RexProcess["foreground"]>, pro
       const id = conversationId(withoutClaudePrompt(chosen.command).command);
       if (id) return id;
     }
+  }
+  if (isAntigravity(program, foreground)) {
+    const active = antigravityConversation(foreground.pid);
+    if (active) return active;
   }
   return conversationId(exactArgv(foreground) ?? processArgv(foreground.pid));
 };
@@ -1185,6 +1501,7 @@ const resolveTarget = (
   taken: Set<string>,
   mayCreate: boolean,
   rules: ExcludeRules,
+  spare?: { sessionId: string; blockId: string },
 ): Target => {
   const sessionId = liveSessions.has(pane.sessionId)
     ? pane.sessionId
@@ -1205,12 +1522,22 @@ const resolveTarget = (
       // A completed --keep-open target cannot take input. Treat it as missing.
     }
     if (!mayCreate) return { skip: CLOSED_SINCE_BOOT, reason: "closed" };
+    // The tab an earlier pass made for this pane, if it is still there and still an idle shell.
+    if (spare && spare.sessionId === sessionId && !taken.has(spare.blockId) && !isExcluded(rules, liveSessions.get(sessionId)!, spare.blockId) &&
+        blocks.some((block) => block.block_id === spare.blockId && block.flavor.endsWith("terminal.shell"))) {
+      const running = foregroundOf(sessionId, spare.blockId);
+      if (running === undefined || running === "login") return { skip: NO_ANSWER, reason: "failed" };
+      if (running === IDLE) return { sessionId, blockId: spare.blockId, created: "new tab" };
+    }
     const reusable = idleTabWithLabel(sessionId, pane.windowLabel, taken);
     if (rexFailures !== failuresBefore) return { skip: NO_ANSWER, reason: "failed" };
     if (reusable && isExcluded(rules, liveSessions.get(sessionId)!, reusable)) return { skip: EXCLUDED };
     if (reusable) return { sessionId, blockId: reusable, created: "idle tab with its label" };
     if (!apply) return { sessionId, blockId: "(new tab)", created: "new tab" };
-    const safeWindowLabel = pane.windowLabel && !pane.windowLabel.startsWith("-");
+    // "Window 1a2b3c4d" is the name Rex gives an unnamed tab, which shows its program's title.
+    // Passing it back would pin that placeholder on the new tab as if someone had chosen it.
+    const named = pane.windowLabel && !hasDefaultWindowLabel(pane);
+    const safeWindowLabel = named && !pane.windowLabel.startsWith("-");
     const output = rex(
       "window", "new", "-s", sessionId,
       ...(safeWindowLabel ? [pane.windowLabel] : []),
@@ -1218,7 +1545,7 @@ const resolveTarget = (
     );
     const created = createdTab(output, false);
     if (!created) return { skip: "could not create a tab", reason: "failed" };
-    if (pane.windowLabel.startsWith("-") && created.windowId) {
+    if (named && pane.windowLabel.startsWith("-") && created.windowId) {
       const failures = rexFailures;
       rex("window", "rename", "-s", sessionId, "--", created.windowId, pane.windowLabel);
       rexFailures = failures;
@@ -1232,7 +1559,7 @@ const resolveTarget = (
   const output = rex(
     "new",
     ...(safeSessionLabel ? [pane.sessionLabel] : []),
-    "-c", pane.cwd, `--window=${pane.windowLabel}`, "--json",
+    "-c", pane.cwd, ...(hasDefaultWindowLabel(pane) ? [] : [`--window=${pane.windowLabel}`]), "--json",
   );
   const created = createdTab(output, true);
   if (!created) return { skip: "could not create a session", reason: "failed" };
@@ -1483,6 +1810,9 @@ const restoreUnlocked = (file: string, apply: boolean, reopenClosed: boolean): R
   if (ownBlock) taken.add(ownBlock);
   const excludeRules = loadExcludeRules();
   const items: PlanItem[] = [];
+  let terminals: Map<string, Set<string>> | undefined;
+  // Saved pane -> the tab this pass made for it, for putting split tabs back together.
+  const newTabs = new Map<string, { sessionId: string; blockId: string }>();
 
   for (const pane of checkpoint.panes) {
     if (!pane.resume) continue;
@@ -1497,13 +1827,19 @@ const restoreUnlocked = (file: string, apply: boolean, reopenClosed: boolean): R
         : unsafeChars
           ? `cd ${JSON.stringify(pane.cwd)} && ${pane.resume.map((arg) => JSON.stringify(arg)).join(" ")}`
           : `cd ${shellQuote(pane.cwd)} && ${pane.resume.map(shellQuote).join(" ")}`;
-    const base = { blockId: pane.blockId, sessionLabel: pane.sessionLabel, windowLabel: pane.windowLabel, program: pane.program, source: pane.source, command, note: pane.note };
+    const base = { blockId: pane.blockId, sessionLabel: pane.sessionLabel, windowLabel: tabName(pane), program: pane.program, source: pane.source, command, note: pane.note };
     if (isExcluded(excludeRules, pane.sessionLabel, pane.blockId)) {
       items.push({ ...base, action: "skip", detail: EXCLUDED });
       continue;
     }
     if (pane.blockId === ownBlock) {
       items.push({ ...base, action: "skip", detail: "this pane is running rexurrect; run the command yourself" });
+      continue;
+    }
+    // A half-hung Rex can leave a tab out of its listing while the agent in it keeps running.
+    // Opening its conversation in a new tab would run it twice.
+    if (pane.tty && !openConversations.blockSessions.has(pane.blockId) && stillOnItsTerminal(pane, (terminals ??= terminalsByBlock()))) {
+      items.push({ ...base, action: "skip", detail: "still running in a tab Rex is not listing; restart Rex before resuming it" });
       continue;
     }
     if (unresolved) {
@@ -1627,7 +1963,12 @@ const restoreUnlocked = (file: string, apply: boolean, reopenClosed: boolean): R
     const takenForPane = canReuseEarlier
       ? new Set([...taken].filter((blockId) => blockId !== earlier.blockId))
       : taken;
-    const target = resolveTarget(pane, liveSessions, apply, takenForPane, mayCreate, excludeRules);
+    const target = resolveTarget(pane, liveSessions, apply, takenForPane, mayCreate, excludeRules, record.tabs?.[key]);
+    const madeTab = !("skip" in target) && (target.created === "new tab" || target.created === "new session");
+    if (apply && madeTab && hasDefaultWindowLabel(pane) && record.tabs?.[key]?.blockId !== target.blockId) {
+      record.tabs = { ...record.tabs, [key]: { sessionId: target.sessionId, blockId: target.blockId } };
+      saveRestoreRecord(record);
+    }
     if ("skip" in target) {
       items.push({ ...base, action: "skip", detail: target.skip, reason: target.reason });
       continue;
@@ -1693,17 +2034,49 @@ const restoreUnlocked = (file: string, apply: boolean, reopenClosed: boolean): R
       }
       record.panes[key].observed = pending;
       delete record.panes[key].pending;
+      delete record.tabs?.[key];
       saveRestoreRecord(record);
     }
     taken.add(target.blockId);
     claimedThisPass.add(target.blockId);
     if (id) openConversations.ids.add(id);
+    if (apply && madeTab) newTabs.set(pane.blockId, { sessionId: target.sessionId, blockId: target.blockId });
     items.push({ ...base, action: "run", detail: target.created || "same pane" });
   }
+  if (apply) rebuildSplits(checkpoint.layouts, newTabs);
   // A manual Resume of the pre-boot checkpoint counts as this boot's restore.
   const result = { file, savedAt: checkpoint.savedAt, applied: apply, items };
   if (apply && fromBeforeBoot && !hasFailures(result)) markRestoredThisBoot();
   return result;
+};
+
+/**
+ * Put panes that shared a split tab back side by side. Restore gives each resumed pane a tab of
+ * its own; this moves those tabs together along the saved tree, top down: at each split the
+ * first resumed pane of the second half joins the first resumed pane of the first half, which at
+ * that moment still fills the whole area being divided. Only tabs restore itself made are moved,
+ * and a pane that wasn't resumed is simply absent. Best effort: a failed move leaves two tabs.
+ */
+const rebuildSplits = (layouts: Checkpoint["layouts"], newTabs: Map<string, { sessionId: string; blockId: string }>): void => {
+  if (!layouts || newTabs.size < 2) return;
+  const first = (node: LayoutNode): { sessionId: string; blockId: string } | undefined =>
+    "block" in node ? newTabs.get(node.block) : first(node.before) ?? first(node.after);
+  const assemble = (node: LayoutNode): void => {
+    if ("block" in node) return;
+    const anchor = first(node.before);
+    const moved = first(node.after);
+    if (anchor && moved && anchor.sessionId === moved.sessionId) {
+      const failures = rexFailures;
+      const percent = Math.min(99, Math.max(1, Math.round((1 - node.ratio) * 100)));
+      rex("move", "-s", anchor.sessionId, moved.blockId, node.direction === "horizontal" ? "right" : "below", anchor.blockId, "--ratio", String(percent));
+      rexFailures = failures;
+    }
+    assemble(node.before);
+    assemble(node.after);
+  };
+  for (const tree of Object.values(layouts)) {
+    if (layoutLeaves(tree).filter((block) => newTabs.has(block)).length >= 2) assemble(tree);
+  }
 };
 
 const hasFailures = (result: RestoreResult): boolean => result.items.some((item) => item.reason === "failed");
@@ -1741,6 +2114,7 @@ const status = () => {
     restoreRunning: restoreLockIsLive(),
     autoRestoreStarted: autoRestoreStartedThisBoot(),
     autoRestoreFinished: autoRestoreFinishedThisBoot(),
+    saveHeld: loadSaveHeld()?.message ?? null,
   };
 };
 
@@ -1836,7 +2210,7 @@ const main = (): void => {
   const apply = rest.includes("--apply");
   const json = rest.includes("--json");
   const file = rest.find((arg) => !arg.startsWith("--"));
-  if (command === "save") return save();
+  if (command === "save") return save(rest.includes("--force"));
   if (command === "show") return show(file);
   if (command === "restore") {
     const result = restore(file ?? defaultRestoreFile(), apply, false, rest.includes("--reopen-closed"));
@@ -1849,7 +2223,7 @@ const main = (): void => {
     const result = status();
     return console.log(json ? JSON.stringify(result) : JSON.stringify(result, null, 2));
   }
-  console.log("Usage: rexurrect save | show [FILE] | restore [FILE] [--apply] [--reopen-closed] [--json] | status [--json] | autorestore");
+  console.log("Usage: rexurrect save [--force] | show [FILE] | restore [FILE] [--apply] [--reopen-closed] [--json] | status [--json] | autorestore");
   console.log("A restore without --apply types nothing, but records which conversations are open (open-since-boot.json).");
   process.exitCode = 1;
 };

@@ -11,6 +11,7 @@ let newReads = 0;
 let lists = 0;
 let blockLists = 0;
 const createdSessions = [];
+let createdWindows = 0;
 const block = { block_id: blockId, window_id: "win", flavor: "terminal.shell" };
 const record = (args) => appendFileSync(process.env.HOME + "/calls", JSON.stringify(args) + "\n");
 
@@ -24,7 +25,13 @@ childProcess.execFileSync = (exe, argv, opts) => {
     const args = fixture.exact ?? (fixture.argv ?? program).split(" ");
     return args.join("\0") + "\0";
   }
+  if (exe === "/usr/sbin/lsof") {
+    if (!fixture.agyLog) throw new Error("no open log");
+    return "p60001\nf1\nn" + fixture.agyLog + "\n";
+  }
   if (exe === "ps") {
+    if (argv[0] === "-axEww") return fixture.psEnv ?? "";
+    if (argv.includes("tty=")) return fixture.tty ?? "??";
     if (argv.includes("lstart=")) return "start";
     if (fixture.psArgs !== undefined) return fixture.psArgs;
     return fixture.exact?.join(" ") ?? fixture.argv ?? program;
@@ -58,7 +65,7 @@ childProcess.execFileSync = (exe, argv, opts) => {
         reads++;
         if (reads === fixture.badAt) return fixture.bad;
         let name;
-        if (target === newBlock) {
+        if (target === newBlock || fixture.newBlocks?.includes(target)) {
           if (Array.isArray(fixture.newPrograms)) {
             name = fixture.newPrograms[Math.min(newReads++, fixture.newPrograms.length - 1)];
           } else {
@@ -80,7 +87,12 @@ childProcess.execFileSync = (exe, argv, opts) => {
   }
   if (command === "window" && sub === "new") {
     record(args);
-    return fixture.badCreation ?? JSON.stringify({ window_id: "window:10000000-0000-4000-8000-000000000099", block_ids: [newBlock] });
+    return fixture.badCreation ?? JSON.stringify({ window_id: "window:10000000-0000-4000-8000-000000000099", block_ids: [fixture.newBlocks?.[createdWindows++] ?? newBlock] });
+  }
+  if (command === "whoami") return JSON.stringify({ started_at: fixture.rexStarted ?? new Date().toISOString() });
+  if (command === "move") {
+    record(args);
+    return "";
   }
   if (command === "new") {
     record(args);
