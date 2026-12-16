@@ -35,7 +35,7 @@
  *   relaunch     Unknown program: runs the same command line again.
  */
 import { execFileSync } from "node:child_process";
-import { existsSync, linkSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, uptime } from "node:os";
 import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -463,64 +463,80 @@ const isExcluded = (rules: ExcludeRules, sessionLabel: string, blockId: string):
   rules.blockSuffixes.some((suffix) => blockId.endsWith(suffix));
 
 const save = (): void => {
-  rexFailures = 0;
-  const sessions = rexJson<{ sessions: { session_id: string; label: string }[] }>("ls", "--json")?.sessions;
-  if (!sessions) throw new Error("Could not list Rex sessions. Is the Rex server running?");
+  const release = acquireLock(SAVE_LOCK, { waitMs: SAVE_LOCK_WAIT_MS, basePollMs: 100, maxPollMs: 1000 });
+  if (!release) throw new Error("Another save is already running. Wait for it to finish, then try again.");
+  try {
+    const capturedMs = Date.now();
+    const capturedAt = new Date(capturedMs).toISOString();
+    rexFailures = 0;
+    const sessions = rexJson<{ sessions: { session_id: string; label: string }[] }>("ls", "--json")?.sessions;
+    if (!sessions) throw new Error("Could not list Rex sessions. Is the Rex server running?");
 
-  const codexDb = openCodexDb();
-  const excludeRules = loadExcludeRules();
-  const panes: PaneRecord[] = [];
-  for (const session of sessions) {
-    const windows = rexJson<{ windows: { window_id: string; label?: string }[] }>("window", "ls", "-s", session.session_id, "--json")?.windows ?? [];
-    const windowLabels = new Map(windows.map((window) => [window.window_id, window.label ?? ""]));
-    const blocks = rexJson<{ blocks: { block_id: string; flavor: string; window_id: string }[] }>("block", "ls", "-s", session.session_id, "--json")?.blocks ?? [];
-    for (const block of blocks) {
-      if (!block.flavor.endsWith("terminal.shell")) continue;
-      if (isExcluded(excludeRules, session.label, block.block_id)) continue;
-      const pane = describePane({
-        sessionId: session.session_id,
-        sessionLabel: session.label,
-        windowId: block.window_id,
-        windowLabel: windowLabels.get(block.window_id) ?? "",
-        blockId: block.block_id,
-      }, codexDb);
-      if (pane) panes.push(pane);
+    const codexDb = openCodexDb();
+    const excludeRules = loadExcludeRules();
+    const panes: PaneRecord[] = [];
+    try {
+      for (const session of sessions) {
+        const windows = rexJson<{ windows: { window_id: string; label?: string }[] }>("window", "ls", "-s", session.session_id, "--json")?.windows ?? [];
+        const windowLabels = new Map(windows.map((window) => [window.window_id, window.label ?? ""]));
+        const blocks = rexJson<{ blocks: { block_id: string; flavor: string; window_id: string }[] }>("block", "ls", "-s", session.session_id, "--json")?.blocks ?? [];
+        for (const block of blocks) {
+          if (!block.flavor.endsWith("terminal.shell")) continue;
+          if (isExcluded(excludeRules, session.label, block.block_id)) continue;
+          const pane = describePane({
+            sessionId: session.session_id,
+            sessionLabel: session.label,
+            windowId: block.window_id,
+            windowLabel: windowLabels.get(block.window_id) ?? "",
+            blockId: block.block_id,
+          }, codexDb);
+          if (pane) panes.push(pane);
+        }
+      }
+    } finally {
+      codexDb?.close();
     }
-  }
-  codexDb?.close();
-  if (rexFailures > 0) {
-    throw new Error(`Rex did not answer ${rexFailures} call(s); nothing saved, the last checkpoint stands.`);
-  }
-  if (panes.length === 0) throw new Error("Rex has no panes open; nothing saved.");
+    if (rexFailures > 0) {
+      throw new Error(`Rex did not answer ${rexFailures} call(s); nothing saved, the last checkpoint stands.`);
+    }
+    if (panes.length === 0) throw new Error("Rex has no panes open; nothing saved.");
 
-  mkdirSync(STATE_DIR, { recursive: true });
-  rememberOpenSinceBoot(panes.map(seenKey).filter((key): key is string => Boolean(key)));
-  // After a reboot, write the first checkpoint even if the layout matches the pre-boot one, so
-  // there is always a record of what was open since the boot.
-  const mirror = tryCheckpoint(LATEST);
-  if (mirror) ensureDatedCopy(mirror);
-  // An interrupted save may have committed a newer dated file but not its
-  // mirror. Compare against what restore will see, even on an unchanged save.
-  let newest = mirror;
-  for (const file of listCheckpoints()) {
-    const saved = tryCheckpoint(file);
-    if (!saved) continue;
-    if (!newest || Date.parse(saved.savedAt) > Date.parse(newest.savedAt)) newest = saved;
-    break;
+    mkdirSync(STATE_DIR, { recursive: true });
+    rememberOpenSinceBoot(panes.map(seenKey).filter((key): key is string => Boolean(key)));
+    // After a reboot, write the first checkpoint even if the layout matches the pre-boot one, so
+    // there is always a record of what was open since the boot.
+    const mirror = tryCheckpoint(LATEST);
+    if (mirror) ensureDatedCopy(mirror);
+    // An interrupted save may have committed a newer dated file but not its
+    // mirror. Compare against what restore will see, even on an unchanged save.
+    let newest = mirror;
+    for (const file of listCheckpoints()) {
+      const saved = tryCheckpoint(file);
+      if (!saved) continue;
+      if (!newest || Date.parse(saved.savedAt) > Date.parse(newest.savedAt)) newest = saved;
+      break;
+    }
+    if (newest && Date.parse(newest.savedAt) > capturedMs) {
+      if (mirror?.savedAt !== newest.savedAt) writeFileAtomic(LATEST, JSON.stringify(newest, null, 2));
+      console.log(`Newer checkpoint ${newest.savedAt} already exists; nothing saved.`);
+      return;
+    }
+    if (newest && Date.parse(newest.savedAt) >= bootTime().getTime() && sameLayout(newest.panes, panes)) {
+      if (mirror?.savedAt !== newest.savedAt) writeFileAtomic(LATEST, JSON.stringify(newest, null, 2));
+      console.log(`Unchanged since ${newest.savedAt}; nothing saved.`);
+      return;
+    }
+    const checkpoint: Checkpoint = { savedAt: capturedAt, panes };
+    const file = datedPath(checkpoint);
+    const contents = JSON.stringify(checkpoint, null, 2);
+    writeFileAtomic(file, contents);
+    writeFileAtomic(LATEST, contents);
+    pruneCheckpoints();
+    show(file);
+    console.log(`\nSaved ${file}\n(also ${LATEST})`);
+  } finally {
+    release();
   }
-  if (newest && Date.parse(newest.savedAt) >= bootTime().getTime() && sameLayout(newest.panes, panes)) {
-    if (mirror?.savedAt !== newest.savedAt) writeFileAtomic(LATEST, JSON.stringify(newest, null, 2));
-    console.log(`Unchanged since ${newest.savedAt}; nothing saved.`);
-    return;
-  }
-  const checkpoint: Checkpoint = { savedAt: new Date().toISOString(), panes };
-  const file = datedPath(checkpoint);
-  const contents = JSON.stringify(checkpoint, null, 2);
-  writeFileAtomic(file, contents);
-  writeFileAtomic(LATEST, contents);
-  pruneCheckpoints();
-  show(file);
-  console.log(`\nSaved ${file}\n(also ${LATEST})`);
 };
 
 /** Compare what restore would do, ignoring pane titles (Codex animates its spinner in them). */
@@ -624,7 +640,10 @@ const autoRestoreStartedThisBoot = (): boolean => {
 };
 
 const RESTORE_LOCK = join(STATE_DIR, "restore.lock");
+const SAVE_LOCK = join(STATE_DIR, "save.lock");
 const RESTORE_LOCK_UNREADABLE_GRACE_MS = 30 * 1000;
+const RESTORE_LOCK_BRIEF_WAIT_MS = 5 * 1000;
+const SAVE_LOCK_WAIT_MS = 30 * 1000;
 
 const isAlive = (pid: number): boolean => {
   try {
@@ -654,6 +673,16 @@ const processStart = (pid: number): string | undefined => {
   }
 };
 
+let cachedSelfStarted: string | undefined;
+let hasSelfStarted = false;
+const selfProcessStart = (): string | undefined => {
+  if (!hasSelfStarted) {
+    cachedSelfStarted = processStart(process.pid);
+    hasSelfStarted = true;
+  }
+  return cachedSelfStarted;
+};
+
 /** Whether pid is still the process that wrote the lock (same start time), not a reused pid. */
 const isSameProcess = (pid: number, started: string | undefined): boolean => {
   if (!isAlive(pid)) return false;
@@ -670,9 +699,9 @@ const isSameProcess = (pid: number, started: string | undefined): boolean => {
   }
 };
 
-/** A lock is live when it is from this boot and its holder is still the same process (pid and
- * start time). No age limit: a slow restore under heavy load can run long and must keep it. */
-const lockIsLive = (path: string): boolean => {
+/** A lock owner file is live when it is from this boot and its holder is still the same process
+ * (pid and start time). No age limit: a slow restore or save under heavy load must keep it. */
+const lockFileIsLive = (path: string, unreadableGraceMs = RESTORE_LOCK_UNREADABLE_GRACE_MS): boolean => {
   let text: string;
   try {
     text = readFileSync(path, "utf8");
@@ -683,67 +712,172 @@ const lockIsLive = (path: string): boolean => {
     const held = JSON.parse(text) as LockInfo;
     return typeof held.pid === "number" && isThisBoot(held.boot) && isSameProcess(held.pid, held.started);
   } catch {
-    // Unparseable: only a lock being written right now could be; treat a young one as live.
+    // Unparseable (or a legacy non-JSON lock file): treat a young one as live.
     try {
-      return Date.now() - statSync(path).mtimeMs < RESTORE_LOCK_UNREADABLE_GRACE_MS;
+      return Date.now() - statSync(path).mtimeMs < unreadableGraceMs;
     } catch {
       return false;
     }
   }
 };
 
+const lockIsLive = (lockPath: string, unreadableGraceMs = RESTORE_LOCK_UNREADABLE_GRACE_MS): boolean => {
+  let stat;
+  try {
+    stat = lstatSync(lockPath);
+  } catch {
+    return false;
+  }
+  if (!stat.isDirectory()) return stat.isFile() && lockFileIsLive(lockPath, unreadableGraceMs);
+  let entries: string[];
+  try {
+    entries = readdirSync(lockPath);
+  } catch {
+    return false;
+  }
+  return entries.some((name) => name !== ".DS_Store" && lockFileIsLive(join(lockPath, name), unreadableGraceMs));
+};
+
 const restoreLockIsLive = (): boolean => lockIsLive(RESTORE_LOCK);
 
-const RESTORE_LOCK_BREAK = `${RESTORE_LOCK}.break`;
-// Breaking spawns sysctl and ps, which take seconds under heavy load; only a long-dead breaker's file is cleared.
-const BREAK_STALE_MS = 60 * 1000;
-
-const inodeOf = (path: string): number | undefined => {
+/**
+ * Removes stale owner entries inside a lock directory without ever moving aside or deleting a live
+ * lock. Each acquisition writes a unique `owner-<uuid>` file inside a temp directory and atomically
+ * renames that non-empty directory onto `lockPath` (which fails with ENOTEMPTY/EEXIST while any
+ * live owner file exists). Breaking only unlinks the exact stale `owner-<uuid>` entry it judged
+ * dead and calls `rmdirSync(lockPath)`, which the kernel refuses (ENOTEMPTY) if a new live owner
+ * has already moved in.
+ */
+const breakStaleLock = (lockPath: string, unreadableGraceMs = RESTORE_LOCK_UNREADABLE_GRACE_MS): void => {
+  let stat;
   try {
-    return statSync(path).ino;
+    stat = lstatSync(lockPath);
   } catch {
-    return undefined;
+    return;
+  }
+  if (!stat.isDirectory()) {
+    // Legacy regular-file lock from an older rexurrect version. unlinkSync fails with
+    // EPERM/EISDIR on a directory, so it can never remove a newly acquired directory lock.
+    if (stat.isFile() && !lockFileIsLive(lockPath, unreadableGraceMs)) {
+      try {
+        unlinkSync(lockPath);
+      } catch {
+        // already gone or already replaced by a directory lock
+      }
+    }
+    return;
+  }
+  let entries: string[];
+  try {
+    entries = readdirSync(lockPath);
+  } catch {
+    return;
+  }
+  for (const name of entries) {
+    const entryPath = join(lockPath, name);
+    if (name !== ".DS_Store" && lockFileIsLive(entryPath, unreadableGraceMs)) return;
+    try {
+      unlinkSync(entryPath);
+    } catch {
+      // already unlinked by another breaker or owner
+    }
+  }
+  try {
+    rmdirSync(lockPath);
+  } catch {
+    // already gone or another live owner already moved into lockPath (ENOTEMPTY)
   }
 };
 
-/**
- * Removes the lock if it is stale. Only one process breaks at a time (an exclusive side file),
- * and only the exact lock it judged (same inode) is removed, so a fresh lock is never deleted.
- */
-const breakStaleLock = (): void => {
+interface AcquireLockOptions {
+  waitMs?: number;
+  basePollMs?: number;
+  maxPollMs?: number;
+  unreadableGraceMs?: number;
+  onWait?: (attempt: number) => void;
+}
+
+const lockBackoffMs = (attempt: number, baseMs: number, maxMs: number): number => {
+  if (attempt < 10) return baseMs;
+  if (attempt < 20) return Math.min(maxMs, baseMs * 5);
+  return maxMs;
+};
+
+const acquireLock = (lockPath: string, options: AcquireLockOptions = {}): (() => void) | undefined => {
+  const {
+    waitMs = 0,
+    basePollMs = 100,
+    maxPollMs = 1000,
+    unreadableGraceMs = RESTORE_LOCK_UNREADABLE_GRACE_MS,
+    onWait,
+  } = options;
+  mkdirSync(dirname(lockPath), { recursive: true });
+  const token = randomUUID();
+  const ownerName = `owner-${token}`;
+  const tempDir = `${lockPath}.${process.pid}.${token}.tmp`;
+  const mine = JSON.stringify({
+    pid: process.pid,
+    started: selfProcessStart(),
+    boot: bootSeconds(),
+    at: Date.now(),
+  } satisfies LockInfo);
+  mkdirSync(tempDir);
+  writeFileSync(join(tempDir, ownerName), mine);
+  let acquired = false;
+  const started = Date.now();
+  let waitedMs = 0;
+  let waitAttempt = 0;
+  let staleAttempts = 0;
   try {
-    writeFileSync(RESTORE_LOCK_BREAK, String(process.pid), { flag: "wx" });
-  } catch {
-    // Another process is breaking it; clear its side file only if that one died mid-break.
-    try {
-      if (Date.now() - statSync(RESTORE_LOCK_BREAK).mtimeMs > BREAK_STALE_MS) unlinkSync(RESTORE_LOCK_BREAK);
-    } catch {
-      // gone already
-    }
-    sleepMs(100);
-    return;
-  }
-  try {
-    const judged = inodeOf(RESTORE_LOCK);
-    if (judged === undefined || restoreLockIsLive() || inodeOf(RESTORE_LOCK) !== judged) return;
-    const aside = `${RESTORE_LOCK}.${process.pid}.stale`;
-    renameSync(RESTORE_LOCK, aside);
-    if (inodeOf(aside) !== judged) {
-      // Moved a different lock than the one judged: put it back.
+    while (true) {
       try {
-        linkSync(aside, RESTORE_LOCK);
-      } catch {
-        // another restore holds the lock now
+        renameSync(tempDir, lockPath);
+        acquired = true;
+        return () => {
+          try {
+            unlinkSync(join(lockPath, ownerName));
+          } catch {
+            // already gone
+          }
+          try {
+            rmdirSync(lockPath);
+          } catch {
+            // already gone or another owner already moved into lockPath
+          }
+        };
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code !== "ENOTEMPTY" && code !== "EEXIST" && code !== "ENOTDIR") throw error;
       }
+      if (lockIsLive(lockPath, unreadableGraceMs)) {
+        if (waitMs <= 0 || waitedMs >= waitMs || Date.now() - started >= waitMs) return undefined;
+        onWait?.(waitAttempt);
+        const delay = Math.min(lockBackoffMs(waitAttempt, basePollMs, maxPollMs), waitMs - waitedMs);
+        sleepMs(delay);
+        waitedMs += delay;
+        waitAttempt++;
+        staleAttempts = 0;
+        continue;
+      }
+      if (staleAttempts >= 8) {
+        if (waitMs <= 0 || waitedMs >= waitMs || Date.now() - started >= waitMs) return undefined;
+        const delay = Math.min(basePollMs, waitMs - waitedMs);
+        sleepMs(delay);
+        waitedMs += delay;
+        staleAttempts = 0;
+        continue;
+      }
+      breakStaleLock(lockPath, unreadableGraceMs);
+      staleAttempts++;
+      if (staleAttempts > 1) sleepMs(25);
     }
-    unlinkSync(aside);
-  } catch {
-    // raced with a release; the caller looks again
   } finally {
-    try {
-      if (readFileSync(RESTORE_LOCK_BREAK, "utf8") === String(process.pid)) unlinkSync(RESTORE_LOCK_BREAK);
-    } catch {
-      // gone already
+    if (!acquired) {
+      try {
+        rmSync(tempDir, { recursive: true, force: true });
+      } catch {
+        // already gone
+      }
     }
   }
 };
@@ -751,40 +885,10 @@ const breakStaleLock = (): void => {
 /**
  * One restore at a time: the app's Resume and the login restore used to run side by side and
  * each opened its own tab for the same conversation. Returns a release function, or undefined
- * while another live restore holds the lock. The lock appears atomically and complete (a temp
- * file, then a hard link that fails with EEXIST while a lock exists).
+ * while another live restore holds the lock past waitMs.
  */
-const acquireRestoreLock = (): (() => void) | undefined => {
-  mkdirSync(STATE_DIR, { recursive: true });
-  const mine = JSON.stringify({ pid: process.pid, started: processStart(process.pid), boot: bootSeconds(), at: Date.now() } satisfies LockInfo);
-  const temp = `${RESTORE_LOCK}.${process.pid}.tmp`;
-  writeFileSync(temp, mine);
-  try {
-    for (let attempt = 0; attempt < 8; attempt++) {
-      try {
-        linkSync(temp, RESTORE_LOCK);
-        return () => {
-          try {
-            if (readFileSync(RESTORE_LOCK, "utf8") === mine) unlinkSync(RESTORE_LOCK);
-          } catch {
-            // already gone
-          }
-        };
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      }
-      if (restoreLockIsLive()) return undefined;
-      breakStaleLock();
-    }
-    return undefined;
-  } finally {
-    try {
-      unlinkSync(temp);
-    } catch {
-      // already gone
-    }
-  }
-};
+const acquireRestoreLock = (options?: AcquireLockOptions): (() => void) | undefined =>
+  acquireLock(RESTORE_LOCK, options);
 
 /**
  * What restores this boot have already done: checkpoint pane → the block it was resumed in.
@@ -1193,63 +1297,32 @@ const loadSeen = (boot = bootSeconds()): Set<string> => {
 
 const SEEN_LOCK = `${SEEN_FILE}.lock`;
 const SEEN_LOCK_STALE_MS = 10_000;
-
-/** Clears a seen-list lock older than 10 s, removing only the exact file judged stale (same inode). */
-const clearStaleSeenLock = (): void => {
-  try {
-    const judged = statSync(SEEN_LOCK);
-    if (Date.now() - judged.mtimeMs <= SEEN_LOCK_STALE_MS) return;
-    const aside = `${SEEN_LOCK}.${process.pid}.stale`;
-    renameSync(SEEN_LOCK, aside);
-    if (statSync(aside).ino !== judged.ino) {
-      // Moved a fresh lock another writer took in between: put it back.
-      try {
-        linkSync(aside, SEEN_LOCK);
-      } catch {
-        // a third writer holds it now
-      }
-    }
-    unlinkSync(aside);
-  } catch {
-    // gone or replaced meanwhile; the caller looks again
-  }
-};
+const SEEN_LOCK_WAIT_MS = 12_000;
 
 /**
  * Adds keys to the per-boot list. Saves and dry runs don't take the restore lock, so the
  * read-merge-write runs under its own short exclusive lock and no writer drops another's keys.
- * Nothing in the locked section spawns a process, and waiters allow 10 s, so a busy machine
+ * Nothing in the locked section spawns a process, and waiters allow 12 s, so a busy machine
  * doesn't make writers give up. Best effort: never blocks a save or restore.
  */
 const rememberOpenSinceBoot = (keys: Iterable<string>): void => {
   const adding = [...keys];
   const boot = bootSeconds(); // spawns sysctl: do it before taking the lock
-  const token = `${process.pid}:${Date.now()}:${Math.random()}`;
   try {
-    mkdirSync(STATE_DIR, { recursive: true });
-    // A bit longer than the stale limit, so a waiter can take over a lock left by a dead writer.
-    for (let attempt = 0; attempt < 240; attempt++) {
-      try {
-        writeFileSync(SEEN_LOCK, token, { flag: "wx" });
-      } catch {
-        clearStaleSeenLock();
-        sleepMs(50);
-        continue;
-      }
-      try {
-        const seen = loadSeen(boot);
-        const before = seen.size;
-        for (const key of adding) seen.add(key);
-        if (seen.size !== before || !existsSync(SEEN_FILE)) writeFileAtomic(SEEN_FILE, JSON.stringify({ boot, keys: [...seen] }));
-      } finally {
-        // Only our own lock: if we were slow and it was cleared, another writer may hold it now.
-        try {
-          if (readFileSync(SEEN_LOCK, "utf8") === token) unlinkSync(SEEN_LOCK);
-        } catch {
-          // already gone
-        }
-      }
-      return;
+    const release = acquireLock(SEEN_LOCK, {
+      waitMs: SEEN_LOCK_WAIT_MS,
+      basePollMs: 50,
+      maxPollMs: 250,
+      unreadableGraceMs: SEEN_LOCK_STALE_MS,
+    });
+    if (!release) return;
+    try {
+      const seen = loadSeen(boot);
+      const before = seen.size;
+      for (const key of adding) seen.add(key);
+      if (seen.size !== before || !existsSync(SEEN_FILE)) writeFileAtomic(SEEN_FILE, JSON.stringify({ boot, keys: [...seen] }));
+    } finally {
+      release();
     }
   } catch {
     // best effort: checkpoints after the boot cover the same ground
@@ -1292,11 +1365,21 @@ const openSinceBoot = (record: RestoreRecord, checkpoint: Checkpoint, file: stri
  * resumed, so a second restore never opens a duplicate tab. With apply it holds the restore
  * lock; `onlyOnce` (the login restore) also gives up if this boot was restored meanwhile.
  */
-const restore = (file: string, apply: boolean, onlyOnce = false, reopenClosed = false): RestoreResult | undefined => {
-  const release = apply ? acquireRestoreLock() : () => {};
+const restore = (
+  file: string,
+  apply: boolean,
+  onlyOnce = false,
+  reopenClosed = false,
+  lockOptions?: AcquireLockOptions,
+  onAcquired?: () => void,
+): RestoreResult | undefined => {
+  const release = apply
+    ? acquireRestoreLock(lockOptions ?? { waitMs: RESTORE_LOCK_BRIEF_WAIT_MS, basePollMs: 100, maxPollMs: 500 })
+    : () => {};
   if (!release) throw new Error("Another restore is running (Restore at Login?). Wait for it to finish, then try again.");
   try {
     if (onlyOnce && restoredThisBoot()) return undefined;
+    onAcquired?.();
     return restoreUnlocked(file, apply, reopenClosed);
   } finally {
     release();
@@ -1447,7 +1530,7 @@ const restoreUnlocked = (file: string, apply: boolean, reopenClosed: boolean): R
         if (apply) {
           saveRestoreRecord(record);
         } else {
-          const release = acquireRestoreLock();
+          const release = acquireRestoreLock({ waitMs: 0 });
           if (release) {
             try {
               const fresh = loadRestoreRecord();
@@ -1716,13 +1799,28 @@ const autorestoreThisBoot = (boot: Date, log: (message: string) => void): string
   log(`Rex answered after ${Math.round((Date.now() - started) / 1000)} s.`);
   // Give Rex a moment to finish restoring its own panes before typing into them.
   sleepMs(REX_WAIT_INTERVAL_MS * 2);
-  // A manual Resume may be running: wait for it. restore() re-checks the marker under the lock.
-  for (let attempt = 0; restoreLockIsLive() && attempt < REX_WAIT_ATTEMPTS; attempt++) {
-    if (attempt % 12 === 0) log("Waiting for a Resume from the app to finish…");
-    sleepMs(REX_WAIT_INTERVAL_MS);
-  }
-  log("Restoring.");
-  const result = restore(file, true, true);
+  // A manual Resume (or brief dry-run settle) may hold restore.lock: wait and acquire atomically
+  // inside restore() with no TOCTOU gap. restore() re-checks the marker once it holds the lock.
+  let lastWaitLog = 0;
+  const result = restore(
+    file,
+    true,
+    true,
+    false,
+    {
+      waitMs: REX_WAIT_ATTEMPTS * REX_WAIT_INTERVAL_MS,
+      basePollMs: 100,
+      maxPollMs: REX_WAIT_INTERVAL_MS,
+      onWait: () => {
+        const now = Date.now();
+        if (lastWaitLog === 0 || now - lastWaitLog >= 60_000) {
+          log("Waiting for a Resume from the app to finish…");
+          lastWaitLog = now;
+        }
+      },
+    },
+    () => log("Restoring."),
+  );
   if (!result) return (log("Resume already ran from the app; nothing to do."), "already restored");
   printRestore(result);
   if (hasFailures(result)) {
