@@ -25,7 +25,7 @@
  * program is still on the pane's own terminal is kept from the last save. When most agent panes
  * are gone or back to a bare shell and the Rex server has restarted since the last save, the
  * last checkpoint stands for 20 minutes so it can still be restored (with a save every 15
- * minutes, until the second one after the restart); `save --force` accepts at once. Tabs closed
+ * minutes, the first two after the restart are held); `save --force` accepts at once. Tabs closed
  * while the same Rex server keeps running are simply saved as closed.
  *
  * Restore without FILE uses the newest checkpoint saved before this Mac last
@@ -252,7 +252,9 @@ const antigravityCommand = (argv: string[], active?: string): string[] => {
 const isAntigravity = (program: string, foreground: NonNullable<RexProcess["foreground"]>): boolean =>
   program === "agy" || (program === "antigravity" && !!foreground.path?.includes("/antigravity-cli/"));
 
-const ANTIGRAVITY_LOG_TAIL_BYTES = 32 * 1024 * 1024;
+// The line that names the conversation is normally near the end. A long run of tool output can
+// push it back, so a second, larger read follows only when the first finds nothing.
+const ANTIGRAVITY_LOG_TAILS_BYTES = [1024 * 1024, 32 * 1024 * 1024];
 const ANTIGRAVITY_ACTIVE = /(?:Streaming|Forwarding user message to) conversation ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/gi;
 
 /**
@@ -270,16 +272,19 @@ const antigravityConversation = (pid: number): string | undefined => {
     const file = listing.split("\n").find((line) => line.startsWith("n"))?.slice(1);
     if (!file || dirname(file) !== join(ANTIGRAVITY_DIR, "log") || !/^cli-[^/]*\.log$/.test(basename(file))) return undefined;
     const size = statSync(file).size;
-    const start = Math.max(0, size - ANTIGRAVITY_LOG_TAIL_BYTES);
-    const buffer = Buffer.alloc(size - start);
-    const fd = openSync(file, "r");
-    try {
-      readSync(fd, buffer, 0, buffer.length, start);
-    } finally {
-      closeSync(fd);
-    }
     let id: string | undefined;
-    for (const match of buffer.toString("utf8").matchAll(ANTIGRAVITY_ACTIVE)) id = match[1].toLowerCase();
+    for (const tail of ANTIGRAVITY_LOG_TAILS_BYTES) {
+      const start = Math.max(0, size - tail);
+      const buffer = Buffer.alloc(size - start);
+      const fd = openSync(file, "r");
+      try {
+        readSync(fd, buffer, 0, buffer.length, start);
+      } finally {
+        closeSync(fd);
+      }
+      for (const match of buffer.toString("utf8").matchAll(ANTIGRAVITY_ACTIVE)) id = match[1].toLowerCase();
+      if (id || start === 0) break;
+    }
     // Only an id Antigravity can still open counts.
     return id && existsSync(join(ANTIGRAVITY_DIR, "conversations", `${id}.db`)) ? id : undefined;
   } catch {
@@ -777,14 +782,18 @@ const save = (force = false): void => {
       const lost = agents.filter((pane) => !now.get(pane.blockId)?.resume && !open.has(identity(pane)));
       if (lost.length >= MASS_LOSS_MIN_PANES && lost.length * 2 >= agents.length) {
         const rexStarted = rexStartedMs();
+        // No start time (a Rex without `whoami --json`): a restart can't be told from closed
+        // tabs, and closed tabs are the everyday case. Save, and say why nothing was held.
+        if (rexStarted === undefined) console.log(`Could not read when Rex started; ${lost.length} agent pane(s) gone are saved as closed.`);
+        const restarted = rexStarted !== undefined && rexStarted > newestMs;
         const since = loadSaveHeld()?.since ?? capturedAt;
-        if ((rexStarted === undefined || rexStarted > newestMs) && capturedMs - Date.parse(since) < SAVE_HOLD_MS) {
+        if (restarted && capturedMs - Date.parse(since) < SAVE_HOLD_MS) {
           const message = `Held: ${lost.length} of ${agents.length} agent panes in the last save are gone since Rex restarted (${lost.map((pane) => sanitizeForTerminal(tabName(pane))).join(", ")}). ` +
             `The save from ${baseline.savedAt} stands so they can be restored; this is accepted after ${SAVE_HOLD_MS / 60_000} minutes, or now with "rexurrect save --force".`;
           writeFileAtomic(SAVE_HELD, JSON.stringify({ boot: bootSeconds(), since, seen: capturedAt, message } satisfies SaveHeld));
           throw new Error(message);
         }
-        if (rexStarted === undefined || rexStarted > newestMs) {
+        if (restarted) {
           console.log(`Accepting a save without ${lost.length} agent pane(s) gone since ${since}. They remain in ${datedPath(baseline)}.`);
         }
       }
