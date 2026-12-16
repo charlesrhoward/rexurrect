@@ -138,6 +138,8 @@ struct CheckpointStatus: Decodable {
     let restoreRunning: Bool?
     let autoRestoreStarted: Bool?
     let autoRestoreFinished: Bool?
+    /// Why the last save was refused (most agent panes vanished at once), if it still is.
+    let saveHeld: String?
 }
 
 struct PlanItem: Decodable, Identifiable {
@@ -532,12 +534,12 @@ final class CheckpointModel: ObservableObject {
         }
     }
 
-    func saveNow() async {
+    func saveNow(force: Bool = false) async {
         guard !mutatingOperationInFlight else { return }
         mutatingOperationInFlight = true
         defer { mutatingOperationInFlight = false }
         await withBusy {
-            let result = await runProcess(runnerPath, ["save"])
+            let result = await runProcess(runnerPath, force ? ["save", "--force"] : ["save"])
             let text = result.code == 0
                 ? result.stdout
                 : (result.stderr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? result.stdout : result.stderr)
@@ -740,6 +742,11 @@ struct MenuContent: View {
         let saved = parseDate(model.status?.latestSavedAt)
         Text("Last saved \(describe(saved)) · \(model.status?.latestPanes ?? 0) panes")
         if let message = model.lastMessage { Text(message) }
+        if model.status?.saveHeld != nil {
+            Text("Save held: most agent panes are gone. Restore them, or save anyway.")
+            Button("Save Anyway") { Task { await model.saveNow(force: true) } }
+                .disabled(model.isBusy)
+        }
         Divider()
         Button("Save Now") { Task { await model.saveNow() } }
             .keyboardShortcut("s")

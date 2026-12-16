@@ -25,14 +25,16 @@ Nothing was sent. Add --apply to run these.
 ## What it does
 
 - **Saves on a schedule.** A LaunchAgent records every pane every 15 minutes. If nothing changed, it writes nothing.
+- **Doesn't let a bad moment replace a good save.** A pane Rex stops listing while its program is still running stays in the save. If most agent panes vanish at once (Rex restarted and brought the tabs back as bare shells, or lost its sessions), the save is held and the last one stands for about half an hour, so you can still restore it. The menu shows the hold with a **Save Anyway** button; `rexurrect save --force` does the same.
 - **Restores the right checkpoint.** It restores the last checkpoint saved *before* the reboot, so an auto-save of your empty shells after boot can't overwrite it.
 - **Resumes each conversation, not just the program.**
   - Claude and Kimi: Rex's own resume record, minus the original prompt, so the agent isn't sent it twice.
     A Claude started before Rex's hook was installed has no record; its conversation ID comes from Claude's own session file if the process start time matches. Otherwise select the conversation manually. Rexurrect also skips older Claude relaunch commands that could repeat a prompt.
-  - Codex uses the pane title and working directory to look up the current thread in `~/.codex/state_5.sqlite`. If there is no unique match, choose the conversation manually. Rexurrect also skips guesses from older checkpoints. It keeps supported model, profile, sandbox and approval options and omits prompts, attachments, arbitrary config overrides and remote connection details.
-  - Antigravity: `--continue`.
+  - Codex uses the pane title and working directory to look up the current thread in `~/.codex/state_5.sqlite` (the blinking "Action Required" marker is ignored). If there is no unique match, choose the conversation manually. Rexurrect also skips guesses from older checkpoints. It keeps supported model, profile, sandbox and approval options and omits prompts, attachments, arbitrary config overrides and remote connection details.
+  - Antigravity: the conversation each pane has open, read from the log that process writes (`--conversation <id>`), so several Antigravity panes each get their own conversation back. A pane whose log can't be read falls back to `--continue`.
   - Anything else is relaunched with its original command line.
 - **Never interrupts running work, never opens a conversation twice.** A pane that is already busy is skipped, and so is any conversation already open in any tab. Missing tabs and sessions are recreated. Only one restore runs at a time: the app waits while Restore at Login is working, and a manual Resume counts as this boot's restore. A tab you close after the reboot stays closed: Resume only recreates tabs that haven't been open since the boot (`rexurrect restore --apply --reopen-closed` brings closed ones back).
+- **Puts tabs back the way they were.** A tab you named keeps its name. An unnamed tab stays unnamed, so Rex shows the program's own title again instead of a placeholder. Panes that shared a split tab are put back side by side at the saved sizes; a pane that wasn't resumed (a bare shell, a conversation already open elsewhere) is left out of the split.
 - **Starts Rex for you.** The menu bar and Dock app opens Rex if it's closed, shows the restore plan, and resumes everything in one click.
 
 ## Install
@@ -71,6 +73,7 @@ Excluded panes are never saved and never typed into. Exclusions apply to the ori
 | | |
 |---|---|
 | `rexurrect save` | Record every pane now |
+| `rexurrect save --force` | Record now even if most agent panes are gone |
 | `rexurrect restore` | Dry run of the restore |
 | `rexurrect restore --apply` | Type the resume commands into the panes |
 | `rexurrect show [FILE]` | Print a checkpoint |

@@ -411,7 +411,8 @@ test("title matching preserves punctuation after the Codex spinner", (t) => {
   db.prepare("UPDATE threads SET name = ? WHERE id = ?").run("#123 Fix", current);
   db.prepare("UPDATE threads SET name = ? WHERE id = ?").run("123 Fix", previous);
   db.close();
-  for (const prefix of ["", "⠕ ", "[ ! ] Action Required | "]) {
+  // Codex blinks the marker: a save can land on "[ . ]" as easily as "[ ! ]".
+  for (const prefix of ["", "⠕ ", "[ ! ] Action Required | ", "[ . ] Action Required | "]) {
     const fixture = { program: "codex", title: prefix + "#123 Fix | work" };
     assert.match(s.restore(fixture).json.items[0].detail, /already open/);
     assert.equal(s.run(fixture, "save").code, 0);
@@ -838,4 +839,76 @@ test("-fish and -sh login shells are recognized as idle shells and ps/sysctl sup
     assert.equal(s2.restore({ program: shell, checkStdio: true }, "--apply").code, 0);
     assert.equal(s2.calls().length, 1);
   }
+});
+
+test("Antigravity resumes the conversation its own log names, not the most recent one", (t) => {
+  const s = sandbox(t);
+  const dir = join(s.home, ".gemini/antigravity-cli");
+  mkdirSync(join(dir, "log"), { recursive: true });
+  mkdirSync(join(dir, "conversations"), { recursive: true });
+  const agyLog = join(dir, "log/cli-20000101_000000.log");
+  writeFileSync(agyLog, [
+    `I0101 00:00:01 1 conversation_manager.go:1] Streaming conversation ${previous}`,
+    `I0101 00:00:02 1 conversation_manager.go:1] Streaming conversation ${current}`,
+    `I0101 00:00:03 1 server.go:1] Starting conversation update stream for ${previous}`,
+    `I0101 00:00:04 1 conversation_manager.go:1] Forwarding user message to conversation ${current} (items=1, media=0)`,
+  ].join("\n"));
+  writeFileSync(join(dir, `conversations/${current}.db`), "");
+  const path = "/opt/homebrew/Caskroom/antigravity-cli/version/antigravity";
+  const fixture = { program: "antigravity", path, exact: [path, "--dangerously-skip-permissions", "--conversation", previous], agyLog };
+  assert.equal(s.run(fixture, "save").code, 0);
+  const saved = s.read("latest.json").panes[0];
+  assert.deepEqual(saved.resume, ["agy", "--dangerously-skip-permissions", "--conversation", current]);
+  assert.equal(saved.source, "agy-log");
+});
+
+test("a save that loses most agent panes is held, keeps panes still running, and is accepted later or with --force", (t) => {
+  const gone = [1, 2, 3, 4].map((n) => `block:10000000-0000-4000-8000-00000000a00${n}`);
+  const before = { savedAt: new Date(Date.now() - 60_000).toISOString(), panes: [
+    { ...pane, program: "shell", source: "shell", resume: null },
+    ...gone.map((id, n) => ({ ...pane, blockId: id, windowLabel: `Agent ${n + 1}`, resume: ["codex", "resume", `10000000-0000-4000-8000-00000000b00${n}`] })),
+  ] };
+  // Rex lists only the shell. Agent 1's program is still attached to its terminal; a daemon
+  // that outlived Agent 2's tab has no terminal and proves nothing.
+  const psEnv = `  501 ttys001  codex A=1 REX_BLOCK=${gone[0]} TERM=x\n  502 ??  node REX_BLOCK=${gone[1]}\n`;
+  const start = () => {
+    const s = sandbox(t);
+    s.put("latest.json", before);
+    return s;
+  };
+
+  const s = start();
+  const held = s.run({ psEnv }, "save");
+  assert.equal(held.code, 1);
+  assert.match(held.error, /^Held: 3 of 4 agent panes .*Agent 2, Agent 3, Agent 4/);
+  assert.equal(s.read("latest.json").savedAt, before.savedAt);
+  assert.match(s.status().saveHeld, /^Held: 3 of 4/);
+  // Still gone after the hold: the save goes through, with the running pane kept.
+  s.put("save-held.json", { ...s.read("save-held.json"), since: new Date(Date.now() - 21 * 60_000).toISOString() });
+  const accepted = s.run({ psEnv }, "save");
+  assert.equal(accepted.code, 0);
+  assert.match(accepted.out, /Rex left out 1 pane\(s\) that are still running \(Agent 1\)/);
+  assert.deepEqual(s.read("latest.json").panes.map((p) => p.blockId), [blockId, gone[0]]);
+  assert.equal(s.status().saveHeld, null);
+
+  const forced = start();
+  assert.equal(forced.run({ psEnv }, "save", "--force").code, 0);
+  assert.deepEqual(forced.read("latest.json").panes.map((p) => p.blockId), [blockId, gone[0]]);
+});
+
+test("restore leaves an unnamed tab unnamed and puts split panes back side by side", (t) => {
+  const windowId = "window:10000000-0000-4000-8000-0000aaaa1111";
+  const second = "block:10000000-0000-4000-8000-000000000007";
+  const newBlocks = [newBlock, "block:10000000-0000-4000-8000-000000000008"];
+  const shared = { windowId, windowLabel: "Window aaaa1111", title: "⠕ Review the diff | work" };
+  const s = sandbox(t, [{ ...pane, ...shared, blockId: lost }, { ...pane, ...shared, blockId: second, resume: ["codex", "resume", previous] }]);
+  const layouts = { [windowId]: { direction: "horizontal", ratio: 0.7, before: { block: lost }, after: { block: second } } };
+  for (const file of ["latest.json", dated]) s.put(file, { ...s.read(file), layouts });
+  const result = s.restore({ newBlocks }, "--apply");
+  assert.equal(result.code, 0);
+  assert.deepEqual(result.json.items.map((item) => [item.action, item.windowLabel]), [["run", "Review the diff | work"], ["run", "Review the diff | work"]]);
+  const created = s.calls().filter((call) => call[0] === "window" && call[1] === "new");
+  assert.equal(created.length, 2);
+  for (const call of created) assert.ok(!call.includes("Window aaaa1111"), `default label passed to window new: ${JSON.stringify(call)}`);
+  assert.deepEqual(s.calls().filter((call) => call[0] === "move"), [["move", "-s", sessionId, newBlocks[1], "right", newBlocks[0], "--ratio", "30"]]);
 });
