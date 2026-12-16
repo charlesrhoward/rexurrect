@@ -2098,11 +2098,33 @@ const printRestore = (result: RestoreResult): void => {
   if (!result.applied) console.log("\nNothing was sent (only which tabs are open was noted). Add --apply to run these.");
 };
 
+type InstallRecord = { commit?: string; date?: string; mode?: string; source?: string; installedAt?: string };
+
+/** What install.sh last installed (install.json): null for an install older than that record, "unreadable" if damaged. */
+const installRecord = (): InstallRecord | null | "unreadable" => {
+  const file = join(STATE_DIR, "install.json");
+  if (!existsSync(file)) return null;
+  try {
+    return JSON.parse(readFileSync(file, "utf8")) as InstallRecord;
+  } catch {
+    return "unreadable";
+  }
+};
+
+const printVersion = (): void => {
+  const installed = installRecord();
+  if (installed === "unreadable") return console.log(`rexurrect (install record unreadable: ${join(STATE_DIR, "install.json")}; rexurrect update rewrites it)`);
+  if (!installed?.commit) return console.log("rexurrect (version unknown: installed before install.sh kept a record; run rexurrect update)");
+  const mode = installed.mode === "app" ? "app + CLI" : "CLI";
+  console.log(`rexurrect ${installed.commit} (${installed.date ?? "?"}), ${mode}, from ${installed.source ?? "?"}`);
+};
+
 /** Last save, boot time, and which checkpoint restore would use. */
 const status = () => {
   const { latest, restoreFile } = selectCheckpoints();
   const restoreFrom = existsSync(restoreFile) ? loadCheckpoint(restoreFile) : undefined;
   return {
+    installed: installRecord(),
     latestSavedAt: latest?.savedAt ?? null,
     latestPanes: latest?.panes.length ?? 0,
     bootTime: bootTime().toISOString(),
@@ -2219,11 +2241,12 @@ const main = (): void => {
     return json ? console.log(JSON.stringify(result)) : printRestore(result);
   }
   if (command === "autorestore") return autorestore();
+  if (command === "version" || command === "--version") return printVersion();
   if (command === "status") {
     const result = status();
     return console.log(json ? JSON.stringify(result) : JSON.stringify(result, null, 2));
   }
-  console.log("Usage: rexurrect save [--force] | show [FILE] | restore [FILE] [--apply] [--reopen-closed] [--json] | status [--json] | autorestore");
+  console.log("Usage: rexurrect save [--force] | show [FILE] | restore [FILE] [--apply] [--reopen-closed] [--json] | status [--json] | autorestore | version | update");
   console.log("A restore without --apply types nothing, but records which conversations are open (open-since-boot.json).");
   process.exitCode = 1;
 };

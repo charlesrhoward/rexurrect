@@ -2,6 +2,14 @@
 # Runs rexurrect with a PATH that works outside a login shell (the launchd
 # auto-save and Rexurrect.app). Picks the newest nvm Node 22+, which has
 # node:sqlite, else Homebrew's node. The script lives next to this wrapper.
+# `rexurrect update` pulls the latest into the checkout it was installed from and reinstalls what changed.
+if [[ "${1:-}" == update ]]; then
+  shift
+  src="$HOME/dev/rexurrect"
+  [[ -r "$HOME/.local/state/rexurrect/source" ]] && src=$(<"$HOME/.local/state/rexurrect/source")
+  [[ -x "$src/install.sh" ]] || { print -u2 "rexurrect update: no checkout at $src. Clone https://github.com/charlesrhoward/rexurrect and run its install.sh once."; exit 1; }
+  exec "$src/install.sh" --update "$@"
+fi
 rex_dir="$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS"
 node_dirs=("$HOME"/.nvm/versions/node/v(2[2-9]|[3-9][0-9]).*/bin(N))
 node_dir=${node_dirs:+$(print -rl -- "${node_dirs[@]}" | sort -V | tail -1)}
