@@ -4,9 +4,17 @@
 # Optional icons, picked up from ../icons/ when present:
 #   AppIcon.png              1024x1024 full-color app icon (Dock, Finder, Login Items)
 #   MenuBarIcon.pdf|svg|png  black-on-transparent menu bar icon, 18x18 pt (PNG at 36x36 px)
+#
+#   build.sh --stamp   print a hash of everything the app is built from, and build nothing. install.sh compares it with
+#                      RexurrectSource in the installed app to skip a rebuild that would change nothing.
 set -euo pipefail
 source_dir=${0:A:h}
 icons_dir="$source_dir/../icons"
+source_stamp() {
+  cat "$source_dir/build.sh" "$source_dir/Rexurrect.swift" "$source_dir/../bin/rexurrect-argv.c" \
+    "$icons_dir"/{AppIcon.png,MenuBarIcon.{pdf,svg,png}}(N) | shasum -a 256 | cut -c1-16
+}
+if [[ "${1:-}" == --stamp ]]; then source_stamp; exit 0; fi
 app="$HOME/Applications/Rexurrect.app"
 bundle_id=io.github.charlesrhoward.rexurrect
 build_dir=$(mktemp -d)
@@ -96,6 +104,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>CFBundleShortVersionString</key><string>1.2</string>
   <key>CFBundleVersion</key><string>3</string>
   <key>RexurrectBuild</key><string>$(date -u +%Y%m%dT%H%M%SZ)</string>
+  <key>RexurrectSource</key><string>$(source_stamp)</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
   $icon_plist_entry
