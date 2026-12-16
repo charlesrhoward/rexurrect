@@ -58,7 +58,7 @@ check "update again: already the latest"       'grep -q "Already the latest" $T/
 print dirty >> $T/co/README.md; git -C $T/origin -c user.email=t@t -c user.name=t commit -q --allow-empty -m again
 print change >> $T/co/install.sh; git -C $T/co -c user.email=t@t -c user.name=t commit -qam local
 $HOME/.local/bin/rexurrect update --cli > $T/out 2>&1; print $? > $T/rc
-check "update: diverged checkout explained"    '[[ $(<$T/rc) != 0 ]] && grep -q "has local changes or has moved away" $T/out'
+check "update: diverged checkout explained"    '[[ $(<$T/rc) != 0 ]] && grep -q "Could not update .*Git said:" $T/out'
 # 6. the app does not build (swiftc fails)
 print '#!/bin/sh\nexit 1' > $T/stub/swiftc; chmod +x $T/stub/swiftc
 rm -rf $HOME/Applications/Rexurrect.app; rm -f $HOME/Library/LaunchAgents/*.plist(N) $HOME/running; : > $HOME/loaded
