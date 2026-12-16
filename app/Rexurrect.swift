@@ -279,6 +279,8 @@ final class CheckpointModel: ObservableObject {
     private var waitingForAutoRestore = false
     private var statusGeneration = 0
     private var appliedStatusGeneration = 0
+    private var planGeneration = 0
+    private var appliedPlanGeneration = 0
     @Published var autoSaveEnabled = BackgroundAgent.isEnabled(autoSaveLabel)
     @Published var autoRestoreEnabled = BackgroundAgent.isEnabled(autoRestoreLabel)
     @Published var openAtLogin = SMAppService.mainApp.status == .enabled
@@ -546,10 +548,21 @@ final class CheckpointModel: ObservableObject {
     }
 
     func loadPlan() async {
+        // Overlapping plan loads can finish out of order. Apply a result (or error)
+        // unless a newer generation was already applied.
+        planGeneration += 1
+        let generation = planGeneration
         await withBusy {
-            switch await runCheckpointJSON(RestoreResult.self, ["restore"]) {
-            case .success(let value): plan = value; planError = nil
-            case .failure(let error): plan = nil; planError = error.localizedDescription
+            let result = await runCheckpointJSON(RestoreResult.self, ["restore"])
+            guard generation > appliedPlanGeneration else { return }
+            appliedPlanGeneration = generation
+            switch result {
+            case .success(let value):
+                plan = value
+                planError = nil
+            case .failure(let error):
+                plan = nil
+                planError = error.localizedDescription
             }
         }
     }
@@ -558,6 +571,9 @@ final class CheckpointModel: ObservableObject {
         guard !mutatingOperationInFlight, let file = plan?.file else { return }
         mutatingOperationInFlight = true
         defer { mutatingOperationInFlight = false }
+        // Discard any pre-apply loadPlan() still in flight; this method reloads the plan on completion.
+        planGeneration += 1
+        appliedPlanGeneration = planGeneration
         await withBusy {
             await openRexIfClosed()
             switch await runCheckpointJSON(RestoreResult.self, ["restore", file, "--apply"] + (reopenClosed ? ["--reopen-closed"] : [])) {
@@ -620,9 +636,11 @@ final class CheckpointModel: ObservableObject {
         }
         NSApp.activate(ignoringOtherApps: true)
         restoreWindow?.makeKeyAndOrderFront(nil)
+        guard !mutatingOperationInFlight else { return }
         Task {
             await withBusy {
                 await openRexIfClosed()
+                guard !mutatingOperationInFlight else { return }
                 await loadPlan()
             }
         }
