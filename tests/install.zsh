@@ -46,8 +46,8 @@ run --auto-restore
 check "auto-restore: default written"          'grep -q "defaults write io.github.charlesrhoward.rexurrect wantsAutoRestore -bool true" $HOME/calls.log'
 check "auto-restore: app quit to relaunch"     'grep -q "^osascript" $HOME/calls.log'
 # 5. update: the recorded checkout is one commit behind GitHub
-git clone -q $REPO $T/origin; git -C $T/origin -c user.email=t@t -c user.name=t commit -q --allow-empty -m "newer upstream"
-git clone -q $T/origin $T/co; git -C $T/co reset -q --hard HEAD~1
+git clone -q $REPO $T/origin; git clone -q $REPO $T/co; git -C $T/co remote set-url origin $T/origin
+git -C $T/origin -c user.email=t@t -c user.name=t commit -q --allow-empty -m "newer upstream"
 rm -rf $HOME/Applications/Rexurrect.app; rm -f $HOME/running $HOME/Library/LaunchAgents/*.plist(N); : > $HOME/loaded
 print -r -- $T/co > $HOME/.local/state/rexurrect/source
 $HOME/.local/bin/rexurrect update --cli > $T/out 2>&1; print $? > $T/rc
@@ -63,11 +63,11 @@ check "update: diverged checkout explained"    '[[ $(<$T/rc) != 0 ]] && grep -q 
 print '#!/bin/sh\nexit 1' > $T/stub/swiftc; chmod +x $T/stub/swiftc
 rm -rf $HOME/Applications/Rexurrect.app; rm -f $HOME/Library/LaunchAgents/*.plist(N) $HOME/running; : > $HOME/loaded
 run
-check "first build fails: falls back to the CLI"     '[[ $(<$T/rc) == 1 ]] && grep -q "Installing the CLI alone instead" $T/out && grep -qx io.github.charlesrhoward.rexurrect.autosave $HOME/loaded && grep -q ": CLI, saving" $T/out'
+check "first build fails: falls back to the CLI"     '[[ $(<$T/rc) == 1 ]] && grep -q "Installing the CLI alone instead" $T/out && grep -q "rerun with --app" $T/out && grep -qx io.github.charlesrhoward.rexurrect.autosave $HOME/loaded && grep -q ": CLI, saving" $T/out'
 rm -f $HOME/Library/LaunchAgents/*.plist(N); : > $HOME/loaded; rm -f $HOME/.local/bin/rexurrect.ts
 mkdir -p $HOME/Applications/Rexurrect.app/Contents; print old-app > $HOME/Applications/Rexurrect.app/Contents/marker
 run
-check "rebuild fails: old app kept, CLI refreshed"   '[[ $(<$T/rc) == 1 ]] && [[ -f $HOME/Applications/Rexurrect.app/Contents/marker ]] && cmp -s $REPO/bin/rexurrect.ts $HOME/.local/bin/rexurrect.ts && grep -q "app + CLI" $T/out && [[ ! -f $HOME/Library/LaunchAgents/io.github.charlesrhoward.rexurrect.autosave.plist ]]'
+check "rebuild fails: old app kept, CLI refreshed"   '[[ $(<$T/rc) == 1 ]] && grep -q "rerun with --rebuild" $T/out && [[ -f $HOME/Applications/Rexurrect.app/Contents/marker ]] && cmp -s $REPO/bin/rexurrect.ts $HOME/.local/bin/rexurrect.ts && grep -q "app + CLI" $T/out && [[ ! -f $HOME/Library/LaunchAgents/io.github.charlesrhoward.rexurrect.autosave.plist ]]'
 rm -f $T/stub/swiftc
 print '{broken' > $HOME/.local/state/rexurrect/install.json
 check "damaged install record is named"              '$REPO/bin/rexurrect-run version | grep -q "install record unreadable"'

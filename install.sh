@@ -36,10 +36,10 @@ version() { git -C "$repo" log -1 --format='%h (%cs)' 2>/dev/null || echo "unkno
 
 # ---------------------------------------------------------------- update this checkout, then run the new installer
 if (( want_update )); then
-  [[ -d "$repo/.git" ]] || { echo "$repo is not a git checkout, so it cannot update itself. Clone https://github.com/charlesrhoward/rexurrect" >&2; exit 1; }
+  git -C "$repo" rev-parse --git-dir >/dev/null 2>&1 || { echo "$repo is not a git checkout, so it cannot update itself. Clone https://github.com/charlesrhoward/rexurrect" >&2; exit 1; }
   before=$(git -C "$repo" rev-parse HEAD)
   if ! pulled=$(git -C "$repo" pull -q --ff-only 2>&1); then
-    echo "Could not update $repo (offline, local changes, or a branch that moved away from GitHub's main). Git said:" >&2
+    echo "Could not update $repo (offline, local changes that conflict with the update, or a branch that moved away from GitHub's main). Git said:" >&2
     print -r -- "$pulled" | tail -3 | sed 's/^/  /' >&2
     exit 1
   fi
@@ -121,15 +121,16 @@ if [[ $mode == app ]]; then
       osascript -e "tell application id \"$label_prefix\" to quit" >/dev/null 2>&1 || true
       for _ in {1..20}; do pgrep -x Rexurrect >/dev/null || break; perl -e 'select(undef,undef,undef,0.25)'; done
     fi
-    pgrep -x Rexurrect >/dev/null || open -g "$app" || echo "Could not open $app (no GUI session?). It opens at the next login." >&2
+    pgrep -x Rexurrect >/dev/null || opened=$(open -g "$app" 2>&1) || echo "Could not open $app: ${opened:-no reason given}. It opens at the next login." >&2
   elif ! "$repo/app/build.sh"; then
     failed=1
-    echo "Rexurrect.app did not build. Rerun with --rebuild once the error above is fixed." >&2
     if [[ ! -d "$app" ]]; then
+      echo "Rexurrect.app did not build. Once the error above is fixed, rerun with --app to switch this Mac to the app." >&2
       # Nothing was replaced yet: fall back to saving from the CLI, so this Mac is covered tonight.
       echo "Installing the CLI alone instead." >&2
       mode=cli
     else
+      echo "Rexurrect.app did not rebuild. Once the error above is fixed, rerun with --rebuild." >&2
       install_cli   # the existing app keeps running and uses the new CLI
     fi
   fi

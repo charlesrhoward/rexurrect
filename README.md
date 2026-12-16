@@ -62,7 +62,7 @@ rexurrect update      # pull the latest into the checkout it was installed from,
 rexurrect version     # which commit is installed, app or CLI, and from where
 ```
 
-`rexurrect update` refuses a checkout with local changes and says so. Restore at Login and the app-or-CLI choice carry over.
+`rexurrect update` only fast-forwards: if local changes conflict with the update, or the checkout moved away from GitHub's main, it stops and shows what git said. Restore at Login and the app-or-CLI choice carry over.
 
 With the app, both schedules live inside Rexurrect.app, so System Settings → General → Login Items & Extensions shows one **Rexurrect** switch under Allow in Background. Turn auto-save and Restore at Login on or off from the app's menu. Opening the new app moves the loose `rexurrect-run` agents from an older install into it.
 
