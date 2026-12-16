@@ -55,11 +55,24 @@ check "update: pulls and reinstalls"           '[[ $(<$T/rc) == 0 ]] && grep -q 
 check "update: checkout at upstream"           '[[ $(git -C $T/co rev-parse HEAD) == $(git -C $T/origin rev-parse HEAD) ]]'
 $HOME/.local/bin/rexurrect update --cli > $T/out 2>&1
 check "update again: already the latest"       'grep -q "Already the latest" $T/out'
-print dirty >> $T/co/README.md; git -C $T/origin -c user.email=t@t -c user.name=t commit -q --allow-empty -m again; git -C $T/origin commit -q --allow-empty -m again2 2>/dev/null
+print dirty >> $T/co/README.md; git -C $T/origin -c user.email=t@t -c user.name=t commit -q --allow-empty -m again
 print change >> $T/co/install.sh; git -C $T/co -c user.email=t@t -c user.name=t commit -qam local
 $HOME/.local/bin/rexurrect update --cli > $T/out 2>&1; print $? > $T/rc
 check "update: diverged checkout explained"    '[[ $(<$T/rc) != 0 ]] && grep -q "has local changes or has moved away" $T/out'
-# 6. help
+# 6. the app does not build (swiftc fails)
+print '#!/bin/sh\nexit 1' > $T/stub/swiftc; chmod +x $T/stub/swiftc
+rm -rf $HOME/Applications/Rexurrect.app; rm -f $HOME/Library/LaunchAgents/*.plist(N) $HOME/running; : > $HOME/loaded
+run
+check "first build fails: falls back to the CLI"     '[[ $(<$T/rc) == 1 ]] && grep -q "Installing the CLI alone instead" $T/out && grep -qx io.github.charlesrhoward.rexurrect.autosave $HOME/loaded && grep -q ": CLI, saving" $T/out'
+rm -f $HOME/Library/LaunchAgents/*.plist(N); : > $HOME/loaded; rm -f $HOME/.local/bin/rexurrect.ts
+mkdir -p $HOME/Applications/Rexurrect.app/Contents; print old-app > $HOME/Applications/Rexurrect.app/Contents/marker
+run
+check "rebuild fails: old app kept, CLI refreshed"   '[[ $(<$T/rc) == 1 ]] && [[ -f $HOME/Applications/Rexurrect.app/Contents/marker ]] && cmp -s $REPO/bin/rexurrect.ts $HOME/.local/bin/rexurrect.ts && grep -q "app + CLI" $T/out && [[ ! -f $HOME/Library/LaunchAgents/io.github.charlesrhoward.rexurrect.autosave.plist ]]'
+rm -f $T/stub/swiftc
+print '{broken' > $HOME/.local/state/rexurrect/install.json
+check "damaged install record is named"              '$REPO/bin/rexurrect-run version | grep -q "install record unreadable"'
+
+# 7. help
 check "help prints usage"                      '$REPO/install.sh --help | grep -q -- "--update"'
 check "unknown flag refused"                   '! $REPO/install.sh --nope 2>/dev/null'
 [[ $FAILED == 0 ]] && rm -rf $T || print "kept $T"

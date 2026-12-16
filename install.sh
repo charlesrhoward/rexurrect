@@ -38,8 +38,9 @@ version() { git -C "$repo" log -1 --format='%h (%cs)' 2>/dev/null || echo "unkno
 if (( want_update )); then
   [[ -d "$repo/.git" ]] || { echo "$repo is not a git checkout, so it cannot update itself. Clone https://github.com/charlesrhoward/rexurrect" >&2; exit 1; }
   before=$(git -C "$repo" rev-parse HEAD)
-  if ! git -C "$repo" pull -q --ff-only; then
-    echo "Could not update $repo: it has local changes or has moved away from GitHub's main. See: git -C $repo status" >&2
+  if ! pulled=$(git -C "$repo" pull -q --ff-only 2>&1); then
+    echo "Could not update $repo (offline, local changes, or a branch that moved away from GitHub's main). Git said:" >&2
+    print -r -- "$pulled" | tail -3 | sed 's/^/  /' >&2
     exit 1
   fi
   if [[ "$(git -C "$repo" rev-parse HEAD)" == "$before" ]]; then echo "Already the latest: $(version)"
@@ -120,7 +121,7 @@ if [[ $mode == app ]]; then
       osascript -e "tell application id \"$label_prefix\" to quit" >/dev/null 2>&1 || true
       for _ in {1..20}; do pgrep -x Rexurrect >/dev/null || break; perl -e 'select(undef,undef,undef,0.25)'; done
     fi
-    pgrep -x Rexurrect >/dev/null || open -g "$app"
+    pgrep -x Rexurrect >/dev/null || open -g "$app" || echo "Could not open $app (no GUI session?). It opens at the next login." >&2
   elif ! "$repo/app/build.sh"; then
     failed=1
     echo "Rexurrect.app did not build. Rerun with --rebuild once the error above is fixed." >&2
@@ -142,7 +143,7 @@ fi
 
 # ---------------------------------------------------------------- what is installed (rexurrect version / update read it)
 print -r -- "$repo" > "$state_dir/source"
-esc() { local s=${1//\\/\\\\}; print -r -- "${s//\"/\\\"}"; }
+esc() { local s=${1//[[:cntrl:]]/}; s=${s//\\/\\\\}; print -r -- "${s//\"/\\\"}"; }
 print -r -- "{\"commit\":\"$(git -C "$repo" rev-parse --short HEAD 2>/dev/null || true)\",\"date\":\"$(git -C "$repo" log -1 --format=%cs 2>/dev/null || true)\",\"mode\":\"$mode\",\"source\":\"$(esc "$repo")\",\"installedAt\":\"$(date -u +%FT%TZ)\"}" \
   > "$state_dir/install.json"
 

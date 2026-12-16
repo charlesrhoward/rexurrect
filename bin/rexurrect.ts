@@ -2100,17 +2100,20 @@ const printRestore = (result: RestoreResult): void => {
 
 type InstallRecord = { commit?: string; date?: string; mode?: string; source?: string; installedAt?: string };
 
-/** What install.sh last installed (install.json), or null for an install older than that record. */
-const installRecord = (): InstallRecord | null => {
+/** What install.sh last installed (install.json): null for an install older than that record, "unreadable" if damaged. */
+const installRecord = (): InstallRecord | null | "unreadable" => {
+  const file = join(STATE_DIR, "install.json");
+  if (!existsSync(file)) return null;
   try {
-    return JSON.parse(readFileSync(join(STATE_DIR, "install.json"), "utf8")) as InstallRecord;
+    return JSON.parse(readFileSync(file, "utf8")) as InstallRecord;
   } catch {
-    return null;
+    return "unreadable";
   }
 };
 
 const printVersion = (): void => {
   const installed = installRecord();
+  if (installed === "unreadable") return console.log(`rexurrect (install record unreadable: ${join(STATE_DIR, "install.json")}; rexurrect update rewrites it)`);
   if (!installed?.commit) return console.log("rexurrect (version unknown: installed before install.sh kept a record; run rexurrect update)");
   const mode = installed.mode === "app" ? "app + CLI" : "CLI";
   console.log(`rexurrect ${installed.commit} (${installed.date ?? "?"}), ${mode}, from ${installed.source ?? "?"}`);
