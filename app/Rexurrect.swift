@@ -115,8 +115,11 @@ enum BackgroundAgent {
         let launchctl = Process()
         launchctl.executableURL = URL(fileURLWithPath: "/bin/launchctl")
         launchctl.arguments = ["bootout", "gui/\(getuid())/\(label)"]
-        try? launchctl.run()
-        launchctl.waitUntilExit()
+        launchctl.standardOutput = FileHandle.nullDevice
+        launchctl.standardError = FileHandle.nullDevice
+        if (try? launchctl.run()) != nil {
+            launchctl.waitUntilExit()
+        }
         try? FileManager.default.removeItem(atPath: path)
         return true
     }
@@ -138,7 +141,11 @@ struct CheckpointStatus: Decodable {
 }
 
 struct PlanItem: Decodable, Identifiable {
-    var id: String { sessionLabel + windowLabel + command }
+    var id: String {
+        listID ?? [blockId ?? "", sessionLabel, windowLabel, command].joined(separator: "\u{0}")
+    }
+    var listID: String?
+    let blockId: String?
     let sessionLabel: String
     let windowLabel: String
     let program: String
@@ -148,6 +155,10 @@ struct PlanItem: Decodable, Identifiable {
     let detail: String
     let reason: String?
     let note: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case blockId, sessionLabel, windowLabel, program, source, command, action, detail, reason, note
+    }
 }
 
 struct RestoreResult: Decodable {
@@ -155,41 +166,85 @@ struct RestoreResult: Decodable {
     let savedAt: String
     let applied: Bool
     let items: [PlanItem]
+
+    private enum CodingKeys: String, CodingKey {
+        case file, savedAt, applied, items
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        file = try container.decode(String.self, forKey: .file)
+        savedAt = try container.decode(String.self, forKey: .savedAt)
+        applied = try container.decode(Bool.self, forKey: .applied)
+        let decoded = try container.decode([PlanItem].self, forKey: .items)
+        items = decoded.enumerated().map { index, item in
+            var copy = item
+            copy.listID = "\(index)\u{0}\(item.blockId ?? "")\u{0}\(item.sessionLabel)\u{0}\(item.windowLabel)\u{0}\(item.command)"
+            return copy
+        }
+    }
 }
 
 private struct CLIError: Decodable { let error: String }
 
 // MARK: - Helpers
 
-/// Runs a command off the main thread and returns its exit code and combined output.
-private func runProcess(_ path: String, _ arguments: [String]) async -> (code: Int32, output: String) {
+private struct ProcessOutput {
+    let code: Int32
+    let stdout: String
+    let stderr: String
+}
+
+/// Runs a command off the main thread and returns its exit code, stdout, and stderr separately.
+private func runProcess(_ path: String, _ arguments: [String]) async -> ProcessOutput {
     await withCheckedContinuation { continuation in
         DispatchQueue.global(qos: .userInitiated).async {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: path)
             process.arguments = arguments
-            let pipe = Pipe()
-            process.standardOutput = pipe
-            process.standardError = pipe
+            let stdoutPipe = Pipe()
+            let stderrPipe = Pipe()
+            process.standardOutput = stdoutPipe
+            process.standardError = stderrPipe
             do {
                 try process.run()
             } catch {
-                continuation.resume(returning: (-1, "Could not run \(path): \(error.localizedDescription)"))
+                continuation.resume(returning: ProcessOutput(code: -1, stdout: "", stderr: "Could not run \(path): \(error.localizedDescription)"))
                 return
             }
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            var stdoutData = Data()
+            var stderrData = Data()
+            let group = DispatchGroup()
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                stdoutData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+                group.leave()
+            }
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+                group.leave()
+            }
+            group.wait()
             process.waitUntilExit()
-            continuation.resume(returning: (process.terminationStatus, String(decoding: data, as: UTF8.self)))
+            continuation.resume(returning: ProcessOutput(
+                code: process.terminationStatus,
+                stdout: String(decoding: stdoutData, as: UTF8.self),
+                stderr: String(decoding: stderrData, as: UTF8.self)
+            ))
         }
     }
 }
 
-/// Runs rexurrect with --json and decodes the result, or returns the CLI's error message.
+/// Runs rexurrect with --json and decodes stdout, or returns the CLI's error message.
 private func runCheckpointJSON<T: Decodable>(_ type: T.Type, _ arguments: [String]) async -> Result<T, Error> {
-    let (_, output) = await runProcess(runnerPath, arguments + ["--json"])
-    let data = Data(output.utf8)
+    let result = await runProcess(runnerPath, arguments + ["--json"])
+    let data = Data(result.stdout.utf8)
     if let value = try? JSONDecoder().decode(T.self, from: data) { return .success(value) }
-    let message = (try? JSONDecoder().decode(CLIError.self, from: data))?.error ?? output.trimmingCharacters(in: .whitespacesAndNewlines)
+    let fallback = [result.stdout, result.stderr]
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .first { !$0.isEmpty } ?? "CLI exited with status \(result.code)"
+    let message = (try? JSONDecoder().decode(CLIError.self, from: data))?.error ?? fallback
     return .failure(NSError(domain: "Rexurrect", code: 1, userInfo: [NSLocalizedDescriptionKey: message]))
 }
 
@@ -218,7 +273,9 @@ final class CheckpointModel: ObservableObject {
     @Published var plan: RestoreResult?
     @Published var planError: String?
     @Published var lastMessage: String?
-    @Published var isBusy = false
+    @Published private var busyCount = 0
+    var isBusy: Bool { busyCount > 0 }
+    private var mutatingOperationInFlight = false
     private var waitingForAutoRestore = false
     private var statusGeneration = 0
     private var appliedStatusGeneration = 0
@@ -227,7 +284,16 @@ final class CheckpointModel: ObservableObject {
     @Published var openAtLogin = SMAppService.mainApp.status == .enabled
 
     private var directoryWatcher: DispatchSourceFileSystemObject?
+    private var watcherDebounceWorkItem: DispatchWorkItem?
+    private var statusRefreshTask: Task<Void, Never>?
+    private var needsAnotherStatusRefresh = false
     private var restoreWindow: NSWindow?
+
+    private func withBusy<T>(_ body: () async -> T) async -> T {
+        busyCount += 1
+        defer { busyCount -= 1 }
+        return await body()
+    }
 
     var pendingCount: Int { plan?.items.filter { $0.action == "run" }.count ?? 0 }
     var closedCount: Int { plan?.items.filter { $0.reason == "closed" }.count ?? 0 }
@@ -350,9 +416,10 @@ final class CheckpointModel: ObservableObject {
         // removed can read .enabled without loading. Re-register on a new build or when launchd
         // doesn't have the job.
         let build = Bundle.main.object(forInfoDictionaryKey: "RexurrectBuild") as? String ?? ""
-        let newBuild = UserDefaults.standard.string(forKey: "registeredBuild") != build
+        let previousBuild = UserDefaults.standard.string(forKey: "registeredBuild")
+        let upgradedBuild = previousBuild != nil && previousBuild != build
         for label in [autoSaveLabel, autoRestoreLabel] where BackgroundAgent.wanted(label) {
-            guard newBuild || !BackgroundAgent.isLoaded(label) else { continue }
+            guard upgradedBuild || !BackgroundAgent.isLoaded(label) else { continue }
             BackgroundAgent.set(label, false)
             BackgroundAgent.set(label, true)
             if !BackgroundAgent.isLoaded(label) {
@@ -377,10 +444,35 @@ final class CheckpointModel: ObservableObject {
         let descriptor = open(stateDir, O_EVTONLY)
         guard descriptor >= 0 else { return }
         let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: descriptor, eventMask: .write, queue: .main)
-        source.setEventHandler { [weak self] in Task { await self?.refreshStatus() } }
+        source.setEventHandler { [weak self] in self?.scheduleWatchedStatusRefresh() }
         source.setCancelHandler { close(descriptor) }
         source.resume()
         directoryWatcher = source
+    }
+
+    private func scheduleWatchedStatusRefresh() {
+        watcherDebounceWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.watcherDebounceWorkItem = nil
+            self?.triggerCoalescedStatusRefresh()
+        }
+        watcherDebounceWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+    }
+
+    private func triggerCoalescedStatusRefresh() {
+        if statusRefreshTask != nil {
+            needsAnotherStatusRefresh = true
+            return
+        }
+        statusRefreshTask = Task { [weak self] in
+            guard let self else { return }
+            repeat {
+                self.needsAnotherStatusRefresh = false
+                await self.refreshStatus()
+            } while self.needsAnotherStatusRefresh
+            self.statusRefreshTask = nil
+        }
     }
 
     var isRexRunning: Bool { !NSRunningApplication.runningApplications(withBundleIdentifier: rexBundleID).isEmpty }
@@ -439,43 +531,51 @@ final class CheckpointModel: ObservableObject {
     }
 
     func saveNow() async {
-        isBusy = true
-        defer { isBusy = false }
-        let (code, output) = await runProcess(runnerPath, ["save"])
-        let lastLine = output.split(separator: "\n").last.map(String.init) ?? ""
-        lastMessage = code == 0 ? (lastLine.hasPrefix("Unchanged") ? "No changes since the last save" : "Saved") : lastLine
-        await refreshStatus()
+        guard !mutatingOperationInFlight else { return }
+        mutatingOperationInFlight = true
+        defer { mutatingOperationInFlight = false }
+        await withBusy {
+            let result = await runProcess(runnerPath, ["save"])
+            let text = result.code == 0
+                ? result.stdout
+                : (result.stderr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? result.stdout : result.stderr)
+            let lastLine = text.split(separator: "\n").last.map(String.init) ?? ""
+            lastMessage = result.code == 0 ? (lastLine.hasPrefix("Unchanged") ? "No changes since the last save" : "Saved") : lastLine
+            await refreshStatus()
+        }
     }
 
     func loadPlan() async {
-        isBusy = true
-        defer { isBusy = false }
-        switch await runCheckpointJSON(RestoreResult.self, ["restore"]) {
-        case .success(let value): plan = value; planError = nil
-        case .failure(let error): plan = nil; planError = error.localizedDescription
+        await withBusy {
+            switch await runCheckpointJSON(RestoreResult.self, ["restore"]) {
+            case .success(let value): plan = value; planError = nil
+            case .failure(let error): plan = nil; planError = error.localizedDescription
+            }
         }
     }
 
     func applyRestore(reopenClosed: Bool = false) async {
-        guard let file = plan?.file else { return }
-        isBusy = true
-        await openRexIfClosed()
-        switch await runCheckpointJSON(RestoreResult.self, ["restore", file, "--apply"] + (reopenClosed ? ["--reopen-closed"] : [])) {
-        case .success(let value):
-            let resumed = value.items.filter { $0.action == "run" }.count
-            let failures = value.items.filter { $0.reason == "failed" }
-            if let first = failures.first {
-                lastMessage = "Sent \(resumed), failed \(failures.count). \(first.windowLabel) — \(first.detail)"
-            } else {
-                lastMessage = "Resumed \(resumed) pane\(resumed == 1 ? "" : "s")"
-                await openRexIfClosed(bringToFront: true)
+        guard !mutatingOperationInFlight, let file = plan?.file else { return }
+        mutatingOperationInFlight = true
+        defer { mutatingOperationInFlight = false }
+        await withBusy {
+            await openRexIfClosed()
+            switch await runCheckpointJSON(RestoreResult.self, ["restore", file, "--apply"] + (reopenClosed ? ["--reopen-closed"] : [])) {
+            case .success(let value):
+                let resumed = value.items.filter { $0.action == "run" }.count
+                let failures = value.items.filter { $0.reason == "failed" }
+                if let first = failures.first {
+                    lastMessage = "Sent \(resumed), failed \(failures.count). \(first.windowLabel) — \(first.detail)"
+                } else {
+                    lastMessage = "Resumed \(resumed) pane\(resumed == 1 ? "" : "s")"
+                    await openRexIfClosed(bringToFront: true)
+                }
+            case .failure(let error):
+                // lastMessage, not planError: the plan reload below would clear planError at once.
+                lastMessage = error.localizedDescription
             }
-        case .failure(let error):
-            // lastMessage, not planError: the plan reload below would clear planError at once.
-            lastMessage = error.localizedDescription
+            await loadPlan()
         }
-        isBusy = false
-        await loadPlan()
     }
 
     func setAutoSave(_ enabled: Bool) {
@@ -521,9 +621,10 @@ final class CheckpointModel: ObservableObject {
         NSApp.activate(ignoringOtherApps: true)
         restoreWindow?.makeKeyAndOrderFront(nil)
         Task {
-            isBusy = true
-            await openRexIfClosed()
-            await loadPlan()
+            await withBusy {
+                await openRexIfClosed()
+                await loadPlan()
+            }
         }
     }
 }
@@ -624,6 +725,7 @@ struct MenuContent: View {
         Divider()
         Button("Save Now") { Task { await model.saveNow() } }
             .keyboardShortcut("s")
+            .disabled(model.isBusy)
         Button("Restore Panes…") { model.showRestoreWindow() }
             .keyboardShortcut("r")
         Button("Open Rex") { Task { await model.openRexIfClosed(bringToFront: true) } }

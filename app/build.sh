@@ -17,7 +17,8 @@ bin_dir="$HOME/.local/bin"
 mkdir -p "$bin_dir"
 clang -Wall -Wextra -O2 "$source_dir/../bin/rexurrect-argv.c" -o "$build_dir/rexurrect-argv"
 
-swiftc -parse-as-library -O -swift-version 5 -target arm64-apple-macos14.0 \
+arch=$(uname -m)
+swiftc -parse-as-library -O -swift-version 5 -target "${arch}-apple-macos14.0" \
   "$source_dir/Rexurrect.swift" -o "$build_dir/Rexurrect"
 
 icon_plist_entry=""
