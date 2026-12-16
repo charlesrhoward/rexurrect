@@ -22,9 +22,11 @@
  * than 14 days are pruned, keeping at least the newest 50.
  *
  * A save never shrinks the checkpoint on Rex's word alone. A pane Rex stops listing while its
- * program is still running is kept from the last save. When most agent panes vanish at once
- * (Rex restarted and brought back bare shells, or many tabs were closed), the last checkpoint
- * stands for about half an hour so it can still be restored; `save --force` accepts at once.
+ * program is still on the pane's own terminal is kept from the last save. When most agent panes
+ * are gone or back to a bare shell and the Rex server has restarted since the last save, the
+ * last checkpoint stands for 20 minutes so it can still be restored (with a save every 15
+ * minutes, until the second one after the restart); `save --force` accepts at once. Tabs closed
+ * while the same Rex server keeps running are simply saved as closed.
  *
  * Restore without FILE uses the newest checkpoint saved before this Mac last
  * booted, so an auto-save that runs after a reboot (and records empty shells)
@@ -62,6 +64,8 @@ interface PaneRecord {
   resume: string[] | null;
   source: ResumeSource;
   note?: string;
+  /** The pane's terminal device ("ttys012"), for telling its own program from one that merely inherited REX_BLOCK. */
+  tty?: string;
 }
 
 /** How a tab with split panes was divided: Rex's own tree, reduced to what restore needs. */
@@ -196,6 +200,16 @@ const exactArgv = ({ pid, argv0 }: NonNullable<RexProcess["foreground"]>): strin
     // A CLI-only install without Command Line Tools has no helper.
   }
   return undefined;
+};
+
+/** The terminal device a process is attached to, as ps names it ("ttys012"); undefined for none. */
+const processTty = (pid: number): string | undefined => {
+  try {
+    const tty = execFileSync("ps", ["-o", "tty=", "-p", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+    return /^ttys?\d+$/.test(tty) ? tty : undefined;
+  } catch {
+    return undefined;
+  }
 };
 
 const processArgv = (pid: number): string[] => {
@@ -455,9 +469,11 @@ const describePane = (
   const title = callBlock<{ title?: string }>(sessionId, blockId, "title")?.title ?? "";
   const program = programName(foreground);
   const cwd = foreground?.cwd ?? pwd;
-  const pane = { ...base, cwd, program, title };
+  const pane: Omit<PaneRecord, "resume" | "source"> = { ...base, cwd, program, title };
 
   if (SHELLS.has(program)) return { ...pane, program: "shell", resume: null, source: "shell" };
+  const tty = processTty(foreground.pid);
+  if (tty) pane.tty = tty;
 
   const records = callBlock<{ records?: RexResumeRecord[] }>(sessionId, blockId, "program_resume_records")?.records ?? [];
   const chosen = records.find((record) => record.chosen);
@@ -557,26 +573,55 @@ const layoutLeaves = (node: LayoutNode): string[] =>
   "block" in node ? [node.block] : [...layoutLeaves(node.before), ...layoutLeaves(node.after)];
 
 /**
- * Rex blocks that still have a program attached to their terminal, read from the REX_BLOCK each
- * pane's processes inherit. A process without a terminal (a daemon that outlived its tab) does
- * not count. Empty when ps can't answer, which callers read as "nothing provably running".
+ * Rex blocks with a program still attached to a terminal, and which terminals: read from the
+ * REX_BLOCK each pane's processes inherit. A daemon that outlived its tab has no terminal and is
+ * left out. A program that opened terminals of its own (tmux, an editor started from the pane)
+ * passes REX_BLOCK on, so callers must also match the pane's own terminal. Empty when ps can't
+ * answer, which callers read as "nothing provably running".
  */
-const blocksWithRunningPrograms = (): Set<string> => {
-  const running = new Set<string>();
+const terminalsByBlock = (): Map<string, Set<string>> => {
+  const running = new Map<string, Set<string>>();
   try {
     const listing = execFileSync("ps", ["-axEww", "-o", "pid=,tty=,command="], {
       encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 15_000, maxBuffer: 256 * 1024 * 1024,
     });
     for (const line of listing.split("\n")) {
-      const tty = line.match(/^\s*\d+\s+(\S+)\s/)?.[1];
-      if (!tty || tty.startsWith("?")) continue;
-      const block = line.match(/ REX_BLOCK=(block:[0-9a-f-]{36})(?: |$)/)?.[1];
-      if (block) running.add(block);
+      const tty = line.match(/^\s*\d+\s+(ttys?\d+)\s/)?.[1];
+      if (!tty) continue;
+      for (const match of line.matchAll(/ REX_BLOCK=(block:[0-9a-f-]{36})(?= |$)/g)) {
+        if (!running.has(match[1])) running.set(match[1], new Set());
+        running.get(match[1])!.add(tty);
+      }
     }
   } catch {
     // Unknown is not "running".
   }
   return running;
+};
+
+/** Whether the program a saved pane ran is still attached to that pane's own terminal. */
+const stillOnItsTerminal = (pane: PaneRecord, terminals: Map<string, Set<string>>): boolean =>
+  !!pane.tty && !!terminals.get(pane.blockId)?.has(pane.tty);
+
+/** When the Rex server started. A restart is what turns every agent tab into a bare shell. */
+const rexStartedMs = (): number | undefined => {
+  const failures = rexFailures;
+  const output = rex("whoami", "--json");
+  rexFailures = failures;
+  try {
+    const started = Date.parse((JSON.parse(output) as { started_at?: string }).started_at ?? "");
+    return Number.isFinite(started) ? started : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+/** The same split with only the saved panes in it: excluded panes and other blocks drop out. */
+const prunedLayout = (node: LayoutNode, saved: Set<string>): LayoutNode | undefined => {
+  if ("block" in node) return saved.has(node.block) ? node : undefined;
+  const before = prunedLayout(node.before, saved);
+  const after = prunedLayout(node.after, saved);
+  return before && after ? { ...node, before, after } : before ?? after;
 };
 
 /**
@@ -585,19 +630,24 @@ const blocksWithRunningPrograms = (): Set<string> => {
  */
 const SAVE_HELD = join(STATE_DIR, "save-held.json");
 const SAVE_HOLD_MS = 20 * 60 * 1000;
+// A hold is one stretch of saves that each saw the loss. Two auto-save intervals without one
+// (Rex down, saves off) and the next loss starts its own hold.
+const SAVE_HOLD_SEEN_WITHIN_MS = 40 * 60 * 1000;
 const CLOSING_TAB_GRACE_MS = 4000;
 const MASS_LOSS_MIN_PANES = 3;
 
 interface SaveHeld {
   boot: number;
   since: string;
+  seen: string;
   message: string;
 }
 
 const loadSaveHeld = (): SaveHeld | undefined => {
   try {
     const held = JSON.parse(readFileSync(SAVE_HELD, "utf8")) as Partial<SaveHeld>;
-    if (isThisBoot(held.boot) && nonempty(held.since) && Number.isFinite(Date.parse(held.since)) && nonempty(held.message)) {
+    if (isThisBoot(held.boot) && nonempty(held.since) && Number.isFinite(Date.parse(held.since)) && nonempty(held.message) &&
+        nonempty(held.seen) && Date.now() - Date.parse(held.seen) < SAVE_HOLD_SEEN_WITHIN_MS) {
       return held as SaveHeld;
     }
   } catch {
@@ -672,54 +722,6 @@ const save = (force = false): void => {
     }
 
     mkdirSync(STATE_DIR, { recursive: true });
-    // Compare with what restore would use now. Only a checkpoint from this boot can be shrunk by
-    // this save: after a reboot restore already prefers the pre-boot one.
-    const standing = tryCheckpoint(LATEST);
-    const baseline = standing && Date.parse(standing.savedAt) >= bootTime().getTime() ? standing : undefined;
-    if (baseline) {
-      const unlisted = baseline.panes.filter((pane) => !listed.has(pane.blockId) && !isExcluded(excludeRules, pane.sessionLabel, pane.blockId));
-      // A half-hung Rex can answer every call and still leave tabs out. A pane whose program is
-      // still attached to its terminal is open, whatever the listing says: keep its record.
-      // Asked twice, a few seconds apart: the program in a tab closed a moment ago is still exiting.
-      let running = unlisted.length > 0 ? blocksWithRunningPrograms() : new Set<string>();
-      if (unlisted.some((pane) => running.has(pane.blockId))) {
-        sleepMs(CLOSING_TAB_GRACE_MS);
-        const again = blocksWithRunningPrograms();
-        running = new Set([...running].filter((block) => again.has(block)));
-      }
-      const kept = unlisted.filter((pane) => running.has(pane.blockId));
-      if (kept.length > 0) {
-        panes.push(...kept);
-        for (const pane of kept) {
-          const tree = baseline.layouts?.[pane.windowId];
-          if (tree && !layouts[pane.windowId]) layouts[pane.windowId] = tree;
-        }
-        console.log(`Rex left out ${kept.length} pane(s) that are still running (${kept.map((pane) => sanitizeForTerminal(tabName(pane))).join(", ")}); kept from the last save.`);
-      }
-      // Agent panes that are gone or back to a bare shell. One at a time is ordinary use. Most of
-      // them at once is a Rex that restarted (it brings tabs back as shells) or lost its sessions:
-      // saving that would replace the checkpoint someone is about to restore.
-      const now = new Map(panes.map((pane) => [pane.blockId, pane]));
-      const agents = baseline.panes.filter((pane) => pane.resume && !isExcluded(excludeRules, pane.sessionLabel, pane.blockId));
-      const lost = agents.filter((pane) => !now.get(pane.blockId)?.resume);
-      const held = loadSaveHeld();
-      if (!force && lost.length >= MASS_LOSS_MIN_PANES && lost.length * 2 >= agents.length) {
-        const since = held?.since ?? capturedAt;
-        if (capturedMs - Date.parse(since) < SAVE_HOLD_MS) {
-          const message = `Held: ${lost.length} of ${agents.length} agent panes in the last save are gone (${lost.map((pane) => sanitizeForTerminal(tabName(pane))).join(", ")}). ` +
-            `The save from ${baseline.savedAt} stands so they can be restored; this is accepted after ${SAVE_HOLD_MS / 60_000} minutes, or now with "rexurrect save --force".`;
-          writeFileAtomic(SAVE_HELD, JSON.stringify({ boot: bootSeconds(), since, message } satisfies SaveHeld));
-          throw new Error(message);
-        }
-        console.log(`Accepting a save without ${lost.length} agent pane(s) gone since ${since}. They remain in ${datedPath(baseline)}.`);
-      }
-    }
-    clearSaveHeld();
-    if (panes.length === 0) throw new Error("Rex has no panes open; nothing saved.");
-
-    rememberOpenSinceBoot(panes.map(seenKey).filter((key): key is string => Boolean(key)));
-    // After a reboot, write the first checkpoint even if the layout matches the pre-boot one, so
-    // there is always a record of what was open since the boot.
     const mirror = tryCheckpoint(LATEST);
     if (mirror) ensureDatedCopy(mirror);
     // An interrupted save may have committed a newer dated file but not its
@@ -730,6 +732,71 @@ const save = (force = false): void => {
       if (!saved) continue;
       if (!newest || Date.parse(saved.savedAt) > Date.parse(newest.savedAt)) newest = saved;
       break;
+    }
+    // Only a checkpoint from this boot can be shrunk by this save: after a reboot restore
+    // already prefers the pre-boot one.
+    const newestMs = newest ? Date.parse(newest.savedAt) : NaN;
+    const baseline = newest && newestMs >= bootTime().getTime() && newestMs <= capturedMs ? newest : undefined;
+    if (baseline) {
+      // A half-hung Rex can answer every call and still leave tabs out. A pane whose program is
+      // still attached to its own terminal is open, whatever the listing says: keep its record.
+      // Asked twice, a few seconds apart: the program in a tab closed a moment ago is still exiting.
+      const unlisted = baseline.panes.filter((pane) => pane.tty && !listed.has(pane.blockId) && !isExcluded(excludeRules, pane.sessionLabel, pane.blockId));
+      const terminals = unlisted.length > 0 ? terminalsByBlock() : new Map<string, Set<string>>();
+      let kept = unlisted.filter((pane) => stillOnItsTerminal(pane, terminals));
+      if (kept.length > 0) {
+        sleepMs(CLOSING_TAB_GRACE_MS);
+        const again = terminalsByBlock();
+        kept = kept.filter((pane) => stillOnItsTerminal(pane, again));
+      }
+      if (kept.length > 0) {
+        panes.push(...kept);
+        for (const pane of kept) {
+          const tree = baseline.layouts?.[pane.windowId];
+          if (tree && !layouts[pane.windowId]) layouts[pane.windowId] = tree;
+        }
+        console.log(`Rex left out ${kept.length} pane(s) that are still running (${kept.map((pane) => sanitizeForTerminal(tabName(pane))).join(", ")}); kept from the last save.`);
+      }
+    }
+    if (panes.length === 0) throw new Error("Rex has no panes open; nothing saved.");
+    // After a reboot, write the first checkpoint even if the layout matches the pre-boot one, so
+    // there is always a record of what was open since the boot.
+    rememberOpenSinceBoot(panes.map(seenKey).filter((key): key is string => Boolean(key)));
+
+    if (baseline && !force) {
+      // Agent panes that are gone or back to a bare shell since the last save. While the same Rex
+      // server has been running that is someone closing tabs, and is saved as it is. After a
+      // restart it is Rex bringing every tab back as a shell (or not at all): saving that would
+      // replace the checkpoint someone is about to restore. A conversation restored into a new
+      // tab has a new block id, so it is matched by what it runs, not where.
+      const identity = (pane: PaneRecord): string =>
+        conversationId(pane.resume ?? []) ?? `${pane.sessionLabel}\u0000${(pane.resume ?? []).join(" ")}`;
+      const now = new Map(panes.map((pane) => [pane.blockId, pane]));
+      const open = new Set(panes.filter((pane) => pane.resume).map(identity));
+      const agents = baseline.panes.filter((pane) => pane.resume && !isExcluded(excludeRules, pane.sessionLabel, pane.blockId));
+      const lost = agents.filter((pane) => !now.get(pane.blockId)?.resume && !open.has(identity(pane)));
+      if (lost.length >= MASS_LOSS_MIN_PANES && lost.length * 2 >= agents.length) {
+        const rexStarted = rexStartedMs();
+        const since = loadSaveHeld()?.since ?? capturedAt;
+        if ((rexStarted === undefined || rexStarted > newestMs) && capturedMs - Date.parse(since) < SAVE_HOLD_MS) {
+          const message = `Held: ${lost.length} of ${agents.length} agent panes in the last save are gone since Rex restarted (${lost.map((pane) => sanitizeForTerminal(tabName(pane))).join(", ")}). ` +
+            `The save from ${baseline.savedAt} stands so they can be restored; this is accepted after ${SAVE_HOLD_MS / 60_000} minutes, or now with "rexurrect save --force".`;
+          writeFileAtomic(SAVE_HELD, JSON.stringify({ boot: bootSeconds(), since, seen: capturedAt, message } satisfies SaveHeld));
+          throw new Error(message);
+        }
+        if (rexStarted === undefined || rexStarted > newestMs) {
+          console.log(`Accepting a save without ${lost.length} agent pane(s) gone since ${since}. They remain in ${datedPath(baseline)}.`);
+        }
+      }
+    }
+    clearSaveHeld();
+
+    // Excluded panes are never saved, in a split either.
+    const savedBlocks = new Set(panes.map((pane) => pane.blockId));
+    for (const [windowId, tree] of Object.entries(layouts)) {
+      const pruned = prunedLayout(tree, savedBlocks);
+      if (pruned && !("block" in pruned)) layouts[windowId] = pruned;
+      else delete layouts[windowId];
     }
     if (newest && Date.parse(newest.savedAt) > capturedMs) {
       if (mirror?.savedAt !== newest.savedAt) writeFileAtomic(LATEST, JSON.stringify(newest, null, 2));
@@ -759,7 +826,7 @@ const save = (force = false): void => {
 /** Compare what restore would do, ignoring pane titles (Codex animates its spinner in them). */
 const sameLayout = (before: PaneRecord[], after: PaneRecord[]): boolean => {
   const key = (panes: PaneRecord[]): string =>
-    JSON.stringify(panes.map(({ blockId, sessionLabel, windowLabel, cwd, program, resume, source }) => [blockId, sessionLabel, windowLabel, cwd, program, resume, source]));
+    JSON.stringify(panes.map(({ blockId, sessionLabel, windowLabel, cwd, program, resume, source, tty }) => [blockId, sessionLabel, windowLabel, cwd, program, resume, source, tty ?? null]));
   return key(before) === key(after);
 };
 
@@ -1122,6 +1189,11 @@ const RESTORE_RECORD = join(STATE_DIR, "restore-record.json");
 interface RestoreRecord {
   boot: number;
   panes: Record<string, { sessionId: string; blockId: string; at: string; pending?: string; observed?: string; conversation?: string | null }>;
+  /**
+   * Unnamed tabs a restore made for a pane and has not started anything in yet (the shell was
+   * still loading, the send failed). The next pass finds the tab here: it has no label to go by.
+   */
+  tabs?: Record<string, { sessionId: string; blockId: string }>;
 }
 
 const loadRestoreRecord = (): RestoreRecord => {
@@ -1420,6 +1492,7 @@ const resolveTarget = (
   taken: Set<string>,
   mayCreate: boolean,
   rules: ExcludeRules,
+  spare?: { sessionId: string; blockId: string },
 ): Target => {
   const sessionId = liveSessions.has(pane.sessionId)
     ? pane.sessionId
@@ -1440,6 +1513,13 @@ const resolveTarget = (
       // A completed --keep-open target cannot take input. Treat it as missing.
     }
     if (!mayCreate) return { skip: CLOSED_SINCE_BOOT, reason: "closed" };
+    // The tab an earlier pass made for this pane, if it is still there and still an idle shell.
+    if (spare && spare.sessionId === sessionId && !taken.has(spare.blockId) && !isExcluded(rules, liveSessions.get(sessionId)!, spare.blockId) &&
+        blocks.some((block) => block.block_id === spare.blockId && block.flavor.endsWith("terminal.shell"))) {
+      const running = foregroundOf(sessionId, spare.blockId);
+      if (running === undefined || running === "login") return { skip: NO_ANSWER, reason: "failed" };
+      if (running === IDLE) return { sessionId, blockId: spare.blockId, created: "new tab" };
+    }
     const reusable = idleTabWithLabel(sessionId, pane.windowLabel, taken);
     if (rexFailures !== failuresBefore) return { skip: NO_ANSWER, reason: "failed" };
     if (reusable && isExcluded(rules, liveSessions.get(sessionId)!, reusable)) return { skip: EXCLUDED };
@@ -1721,6 +1801,7 @@ const restoreUnlocked = (file: string, apply: boolean, reopenClosed: boolean): R
   if (ownBlock) taken.add(ownBlock);
   const excludeRules = loadExcludeRules();
   const items: PlanItem[] = [];
+  let terminals: Map<string, Set<string>> | undefined;
   // Saved pane -> the tab this pass made for it, for putting split tabs back together.
   const newTabs = new Map<string, { sessionId: string; blockId: string }>();
 
@@ -1744,6 +1825,12 @@ const restoreUnlocked = (file: string, apply: boolean, reopenClosed: boolean): R
     }
     if (pane.blockId === ownBlock) {
       items.push({ ...base, action: "skip", detail: "this pane is running rexurrect; run the command yourself" });
+      continue;
+    }
+    // A half-hung Rex can leave a tab out of its listing while the agent in it keeps running.
+    // Opening its conversation in a new tab would run it twice.
+    if (pane.tty && !openConversations.blockSessions.has(pane.blockId) && stillOnItsTerminal(pane, (terminals ??= terminalsByBlock()))) {
+      items.push({ ...base, action: "skip", detail: "still running in a tab Rex is not listing; restart Rex before resuming it" });
       continue;
     }
     if (unresolved) {
@@ -1867,7 +1954,12 @@ const restoreUnlocked = (file: string, apply: boolean, reopenClosed: boolean): R
     const takenForPane = canReuseEarlier
       ? new Set([...taken].filter((blockId) => blockId !== earlier.blockId))
       : taken;
-    const target = resolveTarget(pane, liveSessions, apply, takenForPane, mayCreate, excludeRules);
+    const target = resolveTarget(pane, liveSessions, apply, takenForPane, mayCreate, excludeRules, record.tabs?.[key]);
+    const madeTab = !("skip" in target) && (target.created === "new tab" || target.created === "new session");
+    if (apply && madeTab && hasDefaultWindowLabel(pane) && record.tabs?.[key]?.blockId !== target.blockId) {
+      record.tabs = { ...record.tabs, [key]: { sessionId: target.sessionId, blockId: target.blockId } };
+      saveRestoreRecord(record);
+    }
     if ("skip" in target) {
       items.push({ ...base, action: "skip", detail: target.skip, reason: target.reason });
       continue;
@@ -1933,12 +2025,13 @@ const restoreUnlocked = (file: string, apply: boolean, reopenClosed: boolean): R
       }
       record.panes[key].observed = pending;
       delete record.panes[key].pending;
+      delete record.tabs?.[key];
       saveRestoreRecord(record);
     }
     taken.add(target.blockId);
     claimedThisPass.add(target.blockId);
     if (id) openConversations.ids.add(id);
-    if (apply && target.created) newTabs.set(pane.blockId, { sessionId: target.sessionId, blockId: target.blockId });
+    if (apply && madeTab) newTabs.set(pane.blockId, { sessionId: target.sessionId, blockId: target.blockId });
     items.push({ ...base, action: "run", detail: target.created || "same pane" });
   }
   if (apply) rebuildSplits(checkpoint.layouts, newTabs);
@@ -1952,7 +2045,7 @@ const restoreUnlocked = (file: string, apply: boolean, reopenClosed: boolean): R
  * Put panes that shared a split tab back side by side. Restore gives each resumed pane a tab of
  * its own; this moves those tabs together along the saved tree, top down: at each split the
  * first resumed pane of the second half joins the first resumed pane of the first half, which at
- * that moment still fills the whole area being divided. Only tabs this pass created are moved,
+ * that moment still fills the whole area being divided. Only tabs restore itself made are moved,
  * and a pane that wasn't resumed is simply absent. Best effort: a failed move leaves two tabs.
  */
 const rebuildSplits = (layouts: Checkpoint["layouts"], newTabs: Map<string, { sessionId: string; blockId: string }>): void => {

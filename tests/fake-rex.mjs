@@ -31,6 +31,7 @@ childProcess.execFileSync = (exe, argv, opts) => {
   }
   if (exe === "ps") {
     if (argv[0] === "-axEww") return fixture.psEnv ?? "";
+    if (argv.includes("tty=")) return fixture.tty ?? "??";
     if (argv.includes("lstart=")) return "start";
     if (fixture.psArgs !== undefined) return fixture.psArgs;
     return fixture.exact?.join(" ") ?? fixture.argv ?? program;
@@ -88,6 +89,7 @@ childProcess.execFileSync = (exe, argv, opts) => {
     record(args);
     return fixture.badCreation ?? JSON.stringify({ window_id: "window:10000000-0000-4000-8000-000000000099", block_ids: [fixture.newBlocks?.[createdWindows++] ?? newBlock] });
   }
+  if (command === "whoami") return JSON.stringify({ started_at: fixture.rexStarted ?? new Date().toISOString() });
   if (command === "move") {
     record(args);
     return "";

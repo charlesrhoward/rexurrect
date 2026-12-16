@@ -25,7 +25,7 @@ Nothing was sent. Add --apply to run these.
 ## What it does
 
 - **Saves on a schedule.** A LaunchAgent records every pane every 15 minutes. If nothing changed, it writes nothing.
-- **Doesn't let a bad moment replace a good save.** A pane Rex stops listing while its program is still running stays in the save. If most agent panes vanish at once (Rex restarted and brought the tabs back as bare shells, or lost its sessions), the save is held and the last one stands for about half an hour, so you can still restore it. The menu shows the hold with a **Save Anyway** button; `rexurrect save --force` does the same.
+- **Doesn't let a bad moment replace a good save.** A pane Rex stops listing while its program is still running on that pane's terminal stays in the save. If the Rex server restarted and most agent panes are gone or back to bare shells, the save is held and the last one stands for 20 minutes, so you can still restore it (with a save every 15 minutes, that is until the second auto-save after the restart; restoring the panes lifts the hold at the next save). The menu shows the hold with a **Save Anyway** button; `rexurrect save --force` does the same. Tabs you close while Rex keeps running are saved as closed straight away.
 - **Restores the right checkpoint.** It restores the last checkpoint saved *before* the reboot, so an auto-save of your empty shells after boot can't overwrite it.
 - **Resumes each conversation, not just the program.**
   - Claude and Kimi: Rex's own resume record, minus the original prompt, so the agent isn't sent it twice.

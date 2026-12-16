@@ -862,15 +862,15 @@ test("Antigravity resumes the conversation its own log names, not the most recen
   assert.equal(saved.source, "agy-log");
 });
 
-test("a save that loses most agent panes is held, keeps panes still running, and is accepted later or with --force", (t) => {
+test("after a Rex restart a save that loses most agent panes is held; panes still on their terminal are kept", (t) => {
   const gone = [1, 2, 3, 4].map((n) => `block:10000000-0000-4000-8000-00000000a00${n}`);
   const before = { savedAt: new Date(Date.now() - 60_000).toISOString(), panes: [
     { ...pane, program: "shell", source: "shell", resume: null },
-    ...gone.map((id, n) => ({ ...pane, blockId: id, windowLabel: `Agent ${n + 1}`, resume: ["codex", "resume", `10000000-0000-4000-8000-00000000b00${n}`] })),
+    ...gone.map((id, n) => ({ ...pane, blockId: id, windowLabel: `Agent ${n + 1}`, tty: `ttys00${n + 1}`, resume: ["codex", "resume", `10000000-0000-4000-8000-00000000b00${n}`] })),
   ] };
-  // Rex lists only the shell. Agent 1's program is still attached to its terminal; a daemon
-  // that outlived Agent 2's tab has no terminal and proves nothing.
-  const psEnv = `  501 ttys001  codex A=1 REX_BLOCK=${gone[0]} TERM=x\n  502 ??  node REX_BLOCK=${gone[1]}\n`;
+  // Rex lists only the shell. Agent 1's program is still on its terminal. Agent 2 left a daemon
+  // with no terminal, and Agent 3 a tmux pane on a terminal of its own: neither proves a tab.
+  const psEnv = `  501 ttys001  codex A=1 REX_BLOCK=${gone[0]} TERM=x\n  502 ??  node REX_BLOCK=${gone[1]}\n  503 ttys099  zsh REX_BLOCK=${gone[2]}\n`;
   const start = () => {
     const s = sandbox(t);
     s.put("latest.json", before);
@@ -891,6 +891,18 @@ test("a save that loses most agent panes is held, keeps panes still running, and
   assert.deepEqual(s.read("latest.json").panes.map((p) => p.blockId), [blockId, gone[0]]);
   assert.equal(s.status().saveHeld, null);
 
+  // The same Rex server throughout: those are tabs someone closed, saved at once.
+  const closed = start();
+  assert.equal(closed.run({ psEnv, rexStarted: "2000-01-01T00:00:00.000Z" }, "save").code, 0);
+  assert.equal(closed.read("latest.json").panes.length, 2);
+
+  // Restored into new tabs: the same conversations under new block ids are not lost.
+  const restored = start();
+  const blocks = [0, 1, 2, 3].map((n) => ({ block_id: `block:10000000-0000-4000-8000-00000000c00${n}`, window_id: "win", flavor: "terminal.shell" }));
+  restored.put("latest.json", { ...before, panes: before.panes.slice(1).map((p) => ({ ...p, resume: ["codex", "resume", current] })) });
+  addThreads(restored);
+  assert.equal(restored.run({ blocks, program: "codex", title: "Current task | work" }, "save").code, 0);
+
   const forced = start();
   assert.equal(forced.run({ psEnv }, "save", "--force").code, 0);
   assert.deepEqual(forced.read("latest.json").panes.map((p) => p.blockId), [blockId, gone[0]]);
@@ -898,17 +910,26 @@ test("a save that loses most agent panes is held, keeps panes still running, and
 
 test("restore leaves an unnamed tab unnamed and puts split panes back side by side", (t) => {
   const windowId = "window:10000000-0000-4000-8000-0000aaaa1111";
-  const second = "block:10000000-0000-4000-8000-000000000007";
-  const newBlocks = [newBlock, "block:10000000-0000-4000-8000-000000000008"];
+  const [second, third] = ["block:10000000-0000-4000-8000-000000000007", "block:10000000-0000-4000-8000-000000000009"];
+  const newBlocks = [newBlock, "block:10000000-0000-4000-8000-000000000008", "block:10000000-0000-4000-8000-00000000000a"];
   const shared = { windowId, windowLabel: "Window aaaa1111", title: "⠕ Review the diff | work" };
-  const s = sandbox(t, [{ ...pane, ...shared, blockId: lost }, { ...pane, ...shared, blockId: second, resume: ["codex", "resume", previous] }]);
-  const layouts = { [windowId]: { direction: "horizontal", ratio: 0.7, before: { block: lost }, after: { block: second } } };
+  const s = sandbox(t, [
+    { ...pane, ...shared, blockId: lost },
+    { ...pane, ...shared, blockId: second, resume: ["codex", "resume", previous] },
+    { ...pane, ...shared, blockId: third, program: "sleep", source: "relaunch", resume: ["sleep", "600"] },
+  ]);
+  // lost | (second over third), the left pane 70% wide and the top right one 60% tall.
+  const layouts = { [windowId]: { direction: "horizontal", ratio: 0.7, before: { block: lost },
+    after: { direction: "vertical", ratio: 0.6, before: { block: second }, after: { block: third } } } };
   for (const file of ["latest.json", dated]) s.put(file, { ...s.read(file), layouts });
   const result = s.restore({ newBlocks }, "--apply");
   assert.equal(result.code, 0);
-  assert.deepEqual(result.json.items.map((item) => [item.action, item.windowLabel]), [["run", "Review the diff | work"], ["run", "Review the diff | work"]]);
+  assert.deepEqual(result.json.items.map((item) => [item.action, item.windowLabel]), Array(3).fill(["run", "Review the diff | work"]));
   const created = s.calls().filter((call) => call[0] === "window" && call[1] === "new");
-  assert.equal(created.length, 2);
+  assert.equal(created.length, 3);
   for (const call of created) assert.ok(!call.includes("Window aaaa1111"), `default label passed to window new: ${JSON.stringify(call)}`);
-  assert.deepEqual(s.calls().filter((call) => call[0] === "move"), [["move", "-s", sessionId, newBlocks[1], "right", newBlocks[0], "--ratio", "30"]]);
+  assert.deepEqual(s.calls().filter((call) => call[0] === "move"), [
+    ["move", "-s", sessionId, newBlocks[1], "right", newBlocks[0], "--ratio", "30"],
+    ["move", "-s", sessionId, newBlocks[2], "below", newBlocks[1], "--ratio", "40"],
+  ]);
 });
